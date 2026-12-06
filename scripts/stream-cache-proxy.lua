@@ -48,6 +48,11 @@ local recover_gen = 0
 local recover_fail_count = 0
 local recover_backoff_until = 0
 local recover_poll_timer = nil
+local recover_reloading_url = nil
+local recover_reload_handoff = nil
+local pending_recover_resume = nil
+local last_recover_reload_at = {}
+local last_eof_probe_at = 0
 local unregister_session
 local clear_prefetched_session
 local schedule_prefetch_next
@@ -61,7 +66,15 @@ do
         sleep_ms = function(ms)
             ffi.C.Sleep(ms)
         end
-    else
+    elseif ok then
+        local cdef_ok = pcall(ffi.cdef, "int usleep(unsigned int usec);")
+        if cdef_ok then
+            sleep_ms = function(ms)
+                ffi.C.usleep(math.max(0, math.floor(ms * 1000)))
+            end
+        end
+    end
+    if not sleep_ms then
         sleep_ms = function(ms)
             local target = mp.get_time() + (ms / 1000)
             while mp.get_time() < target do end
@@ -69,18 +82,98 @@ do
     end
 end
 
-local function run_curl(args)
+local curl_tmp_seq = 0
+
+local function get_temp_dir()
+    if package.config:sub(1, 1) == "\\" then
+        return os.getenv("TEMP") or os.getenv("TMP") or "."
+    end
+    return os.getenv("TMPDIR") or "/tmp"
+end
+
+local function write_curl_body_file(body)
+    curl_tmp_seq = curl_tmp_seq + 1
+    local pid = (utils.getpid and tostring(utils.getpid())) or "0"
+    local path = utils.join_path(
+        get_temp_dir(),
+        string.format("mpv-sc-%s-%d.json", pid, curl_tmp_seq)
+    )
+    local f = io.open(path, "wb")
+    if not f then
+        return nil
+    end
+    local wok = f:write(body)
+    local cok = f:close()
+    if not wok or not cok then
+        os.remove(path)
+        return nil
+    end
+    return path
+end
+
+local function run_curl(args, body_data)
     local cmd = { curl_bin, "--noproxy", "*", "-sS" }
+    local tmp_path = nil
+    if body_data ~= nil then
+        tmp_path = write_curl_body_file(body_data)
+        if tmp_path then
+            cmd[#cmd + 1] = "--data-binary"
+            cmd[#cmd + 1] = "@" .. tmp_path
+        else
+            cmd[#cmd + 1] = "-d"
+            cmd[#cmd + 1] = body_data
+        end
+    end
     for _, a in ipairs(args) do
         cmd[#cmd + 1] = a
     end
-    return mp.command_native({
+    local res = mp.command_native({
         name = "subprocess",
         args = cmd,
         playback_only = false,
         capture_stdout = true,
         capture_stderr = true,
     })
+    if tmp_path then
+        os.remove(tmp_path)
+    end
+    return res
+end
+
+local function run_curl_async(args, body_data, opts_extra, callback)
+    local cmd = { curl_bin, "--noproxy", "*", "-sS" }
+    local tmp_path = nil
+    if body_data ~= nil then
+        tmp_path = write_curl_body_file(body_data)
+        if tmp_path then
+            cmd[#cmd + 1] = "--data-binary"
+            cmd[#cmd + 1] = "@" .. tmp_path
+        else
+            cmd[#cmd + 1] = "-d"
+            cmd[#cmd + 1] = body_data
+        end
+    end
+    for _, a in ipairs(args) do
+        cmd[#cmd + 1] = a
+    end
+    local req = {
+        name = "subprocess",
+        args = cmd,
+        playback_only = false,
+    }
+    if opts_extra then
+        for k, v in pairs(opts_extra) do
+            req[k] = v
+        end
+    end
+    mp.command_native_async(req, function(success, res)
+        if tmp_path then
+            os.remove(tmp_path)
+        end
+        if callback then
+            callback(success, res)
+        end
+    end)
 end
 
 local function is_proxy_healthy()
@@ -146,6 +239,30 @@ local function spawn_proxy_daemon_async()
     return true
 end
 
+local PROXY_STREAM_LAVF_O = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5"
+
+local function apply_proxy_reconnect_opts()
+    local existing = mp.get_property("stream-lavf-o") or ""
+    if existing == "" then
+        mp.set_property("file-local-options/stream-lavf-o", PROXY_STREAM_LAVF_O)
+    elseif not existing:find("reconnect=", 1, true) then
+        mp.set_property("file-local-options/stream-lavf-o", existing .. "," .. PROXY_STREAM_LAVF_O)
+    end
+end
+
+local function is_premature_eof(cache_state)
+    local cs = cache_state or mp.get_property_native("demuxer-cache-state")
+    if type(cs) ~= "table" or cs["eof"] ~= true then
+        return false
+    end
+    local dur = mp.get_property_number("duration", 0) or 0
+    if dur <= 30 then
+        return false
+    end
+    local pos = mp.get_property_number("time-pos", 0) or 0
+    return (dur - pos) > 15
+end
+
 local function stop_heartbeat()
     recover_gen = recover_gen + 1
     if heartbeat_timer then
@@ -206,6 +323,7 @@ local function recover_active_session(expected_url, need_restart_daemon)
             url = entry.upstream_url,
             headers = entry.headers or {},
             thumb_policy = opts.thumb_policy,
+            preferred_sid = entry.sid,
         }
         if entry.upstream_proxy ~= nil then
             payload.upstream_proxy = entry.upstream_proxy
@@ -217,16 +335,12 @@ local function recover_active_session(expected_url, need_restart_daemon)
             return
         end
 
-        mp.command_native_async({
-            name = "subprocess",
-            args = {
-                curl_bin, "--noproxy", "*", "-sS", "--max-time", "3",
-                "-X", "POST",
-                "-H", "Content-Type: application/json",
-                "-d", body,
-                base_url .. "/api/register",
-            },
-            playback_only = false,
+        run_curl_async({
+            "--max-time", "3",
+            "-X", "POST",
+            "-H", "Content-Type: application/json",
+            base_url .. "/api/register",
+        }, body, {
             capture_stdout = true,
             capture_stderr = true,
         }, function(success, res)
@@ -246,8 +360,14 @@ local function recover_active_session(expected_url, need_restart_daemon)
             end
 
             if parsed and parsed.sid and parsed.thumb_url then
+                local new_main = parsed.main_url or expected_url
                 entry.sid = parsed.sid
                 entry.thumb_url = parsed.thumb_url
+                if new_main ~= expected_url then
+                    sessions_by_url[expected_url] = nil
+                    sessions_by_url[new_main] = entry
+                    active_url = new_main
+                end
                 mp.set_property("user-data/stream-cache/sid", tostring(parsed.sid))
                 mp.set_property("user-data/stream-cache/thumb-url", parsed.thumb_url)
                 mp.set_property("user-data/stream-cache/thumb-policy", opts.thumb_policy)
@@ -258,6 +378,52 @@ local function recover_active_session(expected_url, need_restart_daemon)
                     "stream-cache session recovered (sid=%s, policy=%s)",
                     tostring(parsed.sid), opts.thumb_policy
                 ))
+                -- If daemon was restarted, main_url changed, or FFmpeg already hit premature EOF,
+                -- reload current playlist item in-place via playlist-play-index (never mutates playlist)
+                -- so the dead demuxer handle is replaced and both playback & thumbnails recover cleanly.
+                local need_reload = daemon_spawned or (new_main ~= expected_url) or is_premature_eof()
+                local now_reload = mp.get_time()
+                local last_reload = last_recover_reload_at[entry.upstream_url] or 0
+                if need_reload and (now_reload - last_reload) >= 15 then
+                    local cur_pos = mp.get_property_number("time-pos")
+                    local was_paused = mp.get_property_bool("pause", false)
+                    local pl_pos = mp.get_property_number("playlist-pos")
+                    last_recover_reload_at[entry.upstream_url] = now_reload
+                    recover_reloading_url = new_main
+                    if pl_pos and pl_pos >= 0 then
+                        recover_reload_handoff = {
+                            main_url = new_main,
+                            upstream_url = entry.upstream_url,
+                            pl_pos = pl_pos,
+                            pos = cur_pos,
+                            pause = was_paused,
+                            ts = now_reload,
+                        }
+                        mp.commandv("playlist-play-index", pl_pos)
+                    else
+                        local reload_opts = {
+                            ["ytdl"] = "no",
+                            ["http-proxy"] = "",
+                            ["prefetch-playlist"] = "no",
+                            ["stream-lavf-o"] = PROXY_STREAM_LAVF_O,
+                        }
+                        if cur_pos and cur_pos > 0.5 then
+                            reload_opts["start"] = string.format("%.3f", cur_pos)
+                        end
+                        pending_recover_resume = {
+                            main_url = new_main,
+                            pos = cur_pos,
+                            pause = was_paused,
+                            ts = now_reload,
+                        }
+                        mp.command_native({
+                            name = "loadfile",
+                            url = new_main,
+                            flags = "replace",
+                            options = reload_opts,
+                        })
+                    end
+                end
                 if schedule_prefetch_next then
                     schedule_prefetch_next()
                 end
@@ -628,17 +794,12 @@ maybe_extend_prefetch_on_idle = function()
         "demuxer cache idle, extending next-episode prefetch (sid=%s, head=%dMiB, tail=2MiB)",
         tostring(pf_sid), stage2_mb
     ))
-    mp.command_native_async({
-        name = "subprocess",
-        args = {
-            curl_bin, "--noproxy", "*", "-sS", "--max-time", "3",
-            "-X", "POST",
-            "-H", "Content-Type: application/json",
-            "-d", pf_body,
-            base_url .. "/api/session/" .. tostring(pf_sid) .. "/prefetch",
-        },
-        playback_only = false,
-    }, function() end)
+    run_curl_async({
+        "--max-time", "3",
+        "-X", "POST",
+        "-H", "Content-Type: application/json",
+        base_url .. "/api/session/" .. tostring(pf_sid) .. "/prefetch",
+    }, pf_body, nil, nil)
 end
 
 local function start_prefetch_next()
@@ -720,16 +881,12 @@ local function start_prefetch_next()
     local expected_active = active_url
     local captured_title = (next_title and next_title ~= "") and next_title or nil
 
-    mp.command_native_async({
-        name = "subprocess",
-        args = {
-            curl_bin, "--noproxy", "*", "-sS", "--max-time", "3",
-            "-X", "POST",
-            "-H", "Content-Type: application/json",
-            "-d", body,
-            base_url .. "/api/register",
-        },
-        playback_only = false,
+    run_curl_async({
+        "--max-time", "3",
+        "-X", "POST",
+        "-H", "Content-Type: application/json",
+        base_url .. "/api/register",
+    }, body, {
         capture_stdout = true,
         capture_stderr = true,
     }, function(success, res)
@@ -755,6 +912,7 @@ local function start_prefetch_next()
             main_url = parsed.main_url,
             thumb_url = parsed.thumb_url,
             sid = parsed.sid,
+            thumb_policy = payload.thumb_policy,
             headers = payload.headers,
             upstream_proxy = payload.upstream_proxy,
             idle_extended = false,
@@ -769,17 +927,12 @@ local function start_prefetch_next()
             head_mb = head_mb,
             tail_mb = 2,
         }) or "{}"
-        mp.command_native_async({
-            name = "subprocess",
-            args = {
-                curl_bin, "--noproxy", "*", "-sS", "--max-time", "3",
-                "-X", "POST",
-                "-H", "Content-Type: application/json",
-                "-d", pf_body,
-                base_url .. "/api/session/" .. tostring(parsed.sid) .. "/prefetch",
-            },
-            playback_only = false,
-        }, function(pf_ok, pf_res)
+        run_curl_async({
+            "--max-time", "3",
+            "-X", "POST",
+            "-H", "Content-Type: application/json",
+            base_url .. "/api/session/" .. tostring(parsed.sid) .. "/prefetch",
+        }, pf_body, nil, function(pf_ok, pf_res)
             if pf_ok and pf_res and pf_res.status == 0 and prefetched_session == pf_entry then
                 maybe_extend_prefetch_on_idle()
             end
@@ -889,6 +1042,7 @@ local function adopt_prefetched_session(target)
     mp.set_property("file-local-options/ytdl", "no")
     mp.set_property("file-local-options/http-proxy", "")
     mp.set_property("file-local-options/prefetch-playlist", "no")
+    apply_proxy_reconnect_opts()
     if opts.main_demuxer_max_bytes ~= "" then
         mp.set_property("file-local-options/demuxer-max-bytes", opts.main_demuxer_max_bytes)
     end
@@ -902,14 +1056,62 @@ local function adopt_prefetched_session(target)
         mp.set_property("user-data/stream-cache/thumb-policy", opts.thumb_policy)
         start_heartbeat()
     end
+    if pf.thumb_policy ~= opts.thumb_policy then
+        local sync_body = utils.format_json({ thumb_policy = opts.thumb_policy })
+        if sync_body then
+            run_curl_async({
+                "--max-time", "2",
+                "-X", "POST",
+                "-H", "Content-Type: application/json",
+                base_url .. "/api/session/" .. tostring(pf.sid) .. "/policy",
+            }, sync_body, nil, nil)
+        end
+    end
     msg.info(string.format("stream cached via prefetched session (sid=%s, policy=%s)", tostring(pf.sid), opts.thumb_policy))
     return true
 end
 
--- Priority 5 runs BEFORE ytdl_hook (priority 10) for prefetched episodes only,
+-- Priority 5 runs BEFORE ytdl_hook (priority 10) for recovered handoff and prefetched episodes,
 -- preventing yt-dlp.exe from spending ~2.5s probing extensionless 302 redirect URLs.
 mp.add_hook("on_load", 5, function()
-    if not opts.enabled or not prefetched_session then return end
+    if not opts.enabled then return end
+
+    if recover_reload_handoff then
+        local h = recover_reload_handoff
+        if (mp.get_time() - h.ts) > 15 then
+            recover_reload_handoff = nil
+        else
+            local cur_pl_pos = mp.get_property_number("playlist-pos")
+            local target = mp.get_property("stream-open-filename") or mp.get_property("path") or ""
+            if (cur_pl_pos and cur_pl_pos == h.pl_pos) or target == h.upstream_url then
+                recover_reload_handoff = nil
+                mp.set_property("stream-open-filename", h.main_url)
+                mp.set_property("file-local-options/ytdl", "no")
+                mp.set_property("file-local-options/http-proxy", "")
+                mp.set_property("file-local-options/prefetch-playlist", "no")
+                apply_proxy_reconnect_opts()
+                if opts.main_demuxer_max_bytes ~= "" then
+                    mp.set_property("file-local-options/demuxer-max-bytes", opts.main_demuxer_max_bytes)
+                end
+                if opts.main_demuxer_max_back_bytes ~= "" then
+                    mp.set_property("file-local-options/demuxer-max-back-bytes", opts.main_demuxer_max_back_bytes)
+                end
+                if h.pos and h.pos > 0.5 then
+                    mp.set_property("file-local-options/start", string.format("%.3f", h.pos))
+                end
+                pending_recover_resume = {
+                    main_url = h.main_url,
+                    pos = h.pos,
+                    pause = h.pause,
+                    ts = mp.get_time(),
+                }
+                msg.info("reattached in-place reload to recovered stream-cache session")
+                return
+            end
+        end
+    end
+
+    if not prefetched_session then return end
 
     local target = mp.get_property("stream-open-filename")
     if not target or target == "" then
@@ -977,9 +1179,8 @@ mp.add_hook("on_load", 60, function()
         "--max-time", "0.35",
         "-X", "POST",
         "-H", "Content-Type: application/json",
-        "-d", body,
         base_url .. "/api/register",
-    })
+    }, body)
     if not res or res.status ~= 0 or not res.stdout or res.stdout == "" then
         if not ensure_proxy_running() then
             return
@@ -988,9 +1189,8 @@ mp.add_hook("on_load", 60, function()
             "--max-time", "3",
             "-X", "POST",
             "-H", "Content-Type: application/json",
-            "-d", body,
             base_url .. "/api/register",
-        })
+        }, body)
     end
     if not res or res.status ~= 0 or not res.stdout or res.stdout == "" then
         msg.warn("failed to register stream session with local cache proxy")
@@ -1015,6 +1215,7 @@ mp.add_hook("on_load", 60, function()
     -- Disable internal silent playlist prefetch on proxied streams so next episode
     -- always goes through `on_load` and gets registered with the local cache proxy.
     mp.set_property("file-local-options/prefetch-playlist", "no")
+    apply_proxy_reconnect_opts()
     if opts.main_demuxer_max_bytes ~= "" then
         mp.set_property("file-local-options/demuxer-max-bytes", opts.main_demuxer_max_bytes)
     end
@@ -1053,6 +1254,20 @@ mp.register_event("file-loaded", function()
         mp.set_property("user-data/stream-cache/thumb-policy", opts.thumb_policy)
         start_heartbeat()
         schedule_prefetch_next()
+        if pending_recover_resume then
+            local pr = pending_recover_resume
+            pending_recover_resume = nil
+            if pr.main_url == open_fn and (mp.get_time() - pr.ts) < 15 then
+                if pr.pos and pr.pos > 0.5 then
+                    local cur_t = mp.get_property_number("time-pos", 0) or 0
+                    if math.abs(cur_t - pr.pos) > 1.5 then
+                        mp.commandv("seek", pr.pos, "absolute", "exact")
+                    end
+                end
+                mp.set_property_bool("pause", pr.pause == true)
+                mp.osd_message("缓存代理已自动恢复重连", 2)
+            end
+        end
     else
         clear_prefetched_session(false)
         if active_url then
@@ -1084,6 +1299,19 @@ mp.observe_property("demuxer-cache-idle", "bool", function(_, is_idle)
     end
 end)
 
+mp.observe_property("demuxer-cache-state", "native", function(_, cs)
+    if not active_url or recover_in_flight or heartbeat_in_flight then
+        return
+    end
+    if is_premature_eof(cs) then
+        local now = mp.get_time()
+        if (now - last_eof_probe_at) >= 3.0 then
+            last_eof_probe_at = now
+            send_heartbeat()
+        end
+    end
+end)
+
 mp.observe_property("idle-active", "bool", function(_, is_idle)
     if is_idle then
         clear_playlist_debounce_timer()
@@ -1097,6 +1325,11 @@ mp.observe_property("idle-active", "bool", function(_, is_idle)
 end)
 
 mp.register_event("end-file", function()
+    if recover_reloading_url and active_url == recover_reloading_url then
+        recover_reloading_url = nil
+        return
+    end
+    recover_reloading_url = nil
     if active_url then
         release_url_session(active_url, false)
     end
@@ -1157,8 +1390,37 @@ local function show_stats()
     end)
 end
 
+local policy_gen = 0
+
+local function sync_policy_to_session(sid, policy, on_done)
+    local body, err = utils.format_json({ thumb_policy = policy })
+    if not body then
+        if on_done then on_done(false, nil, "json_encode:" .. tostring(err)) end
+        return
+    end
+    run_curl_async({
+        "--max-time", "2",
+        "-w", "\n%{http_code}",
+        "-X", "POST",
+        "-H", "Content-Type: application/json",
+        base_url .. "/api/session/" .. tostring(sid) .. "/policy",
+    }, body, {
+        capture_stdout = true,
+        capture_stderr = true,
+    }, function(success, res)
+        local http_code = res and res.stdout and res.stdout:match("(%d%d%d)%s*$")
+        local ok = success and res and res.status == 0 and http_code == "200"
+        if on_done then
+            on_done(ok, http_code, res and res.stderr or "", res and res.status)
+        end
+    end)
+end
+
 local function toggle_thumb_policy()
-    local next_policy = (opts.thumb_policy == "on_demand") and "cache_only" or "on_demand"
+    local prev_policy = opts.thumb_policy
+    local next_policy = (prev_policy == "on_demand") and "cache_only" or "on_demand"
+    policy_gen = policy_gen + 1
+    local my_gen = policy_gen
     opts.thumb_policy = next_policy
     local label = format_policy_label(next_policy)
 
@@ -1170,43 +1432,34 @@ local function toggle_thumb_policy()
 
     mp.set_property("user-data/stream-cache/thumb-policy", next_policy)
 
-    local body, err = utils.format_json({ thumb_policy = next_policy })
-    if not body then
-        msg.warn("failed to encode thumb_policy payload: " .. tostring(err))
-        mp.osd_message("缩略图策略同步失败: " .. label, 3)
-        return
-    end
-
     local sid = entry.sid
-    mp.command_native_async({
-        name = "subprocess",
-        args = {
-            curl_bin, "--noproxy", "*", "-sS", "--max-time", "2",
-            "-w", "\n%{http_code}",
-            "-X", "POST",
-            "-H", "Content-Type: application/json",
-            "-d", body,
-            base_url .. "/api/session/" .. tostring(sid) .. "/policy",
-        },
-        playback_only = false,
-        capture_stdout = true,
-        capture_stderr = true,
-    }, function(success, res)
-        local http_code = res and res.stdout and res.stdout:match("(%d%d%d)%s*$")
-        if not success or not res or res.status ~= 0 or http_code ~= "200" then
+    sync_policy_to_session(sid, next_policy, function(ok, http_code, stderr, status)
+        if not ok then
             msg.warn(string.format(
                 "failed to sync thumb_policy=%s for sid=%s (status=%s, http=%s, stderr=%s)",
                 next_policy,
                 tostring(sid),
-                tostring(res and res.status),
+                tostring(status),
                 tostring(http_code),
-                tostring(res and res.stderr or "")
+                tostring(stderr)
             ))
-            mp.osd_message("缩略图策略同步代理失败: " .. label, 3)
+            if my_gen == policy_gen then
+                opts.thumb_policy = prev_policy
+                mp.set_property("user-data/stream-cache/thumb-policy", prev_policy)
+            end
+            mp.osd_message("缩略图策略同步代理失败，已回滚: " .. format_policy_label(opts.thumb_policy), 3)
             return
         end
         msg.info(string.format("updated thumb_policy=%s for sid=%s", next_policy, tostring(sid)))
         mp.osd_message("缩略图策略已切换: " .. label, 3)
+        if prefetched_session and prefetched_session.sid then
+            local pf_ref = prefetched_session
+            sync_policy_to_session(pf_ref.sid, next_policy, function(pf_ok)
+                if pf_ok and prefetched_session == pf_ref then
+                    pf_ref.thumb_policy = next_policy
+                end
+            end)
+        end
     end)
 end
 

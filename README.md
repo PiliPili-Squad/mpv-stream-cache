@@ -24,7 +24,9 @@
    - macOS（Apple Silicon）：`mpv-stream-cache-macos-arm64.tar.gz`
    - macOS（Intel）：`mpv-stream-cache-macos-x86_64.tar.gz`
    - Linux：`mpv-stream-cache-linux-x86_64.tar.gz`
-2. 将压缩包内的 `bin/`、`scripts/`（**覆盖替换原版 `thumbfast.lua`**）与 `script-opts/` 解压到 mpv 配置目录（Windows 为 `portable_config/`，macOS/Linux 为 `~/.config/mpv/`）。
+2. 将压缩包内的 `bin/`、`scripts/`（**覆盖替换原版 `thumbfast.lua`**，若存在旧的 `scripts/thumbfast/` 子目录请先移除）与 `script-opts/` 直接平铺解压到 mpv 配置目录（**切勿多套一层压缩包文件夹**）：
+   - Windows：若 `mpv.exe` 同级存在 `portable_config/` 目录，解压到 `portable_config/`；否则解压到 `%APPDATA%\mpv\`（确认最终路径为 `<配置目录>\bin\mpv-stream-cache.exe`）。
+   - macOS / Linux：解压到 `~/.config/mpv/`。
 3. macOS / Linux 请确认系统已安装 `curl` 并赋予可执行权限；macOS 首次运行未签名二进制还需解除 Gatekeeper 隔离：
    ```bash
    chmod +x ~/.config/mpv/bin/mpv-stream-cache
@@ -42,6 +44,20 @@ CTRL+SHIFT+s  script-message-to stream_cache_proxy show-stats
 CTRL+SHIFT+t  script-message-to stream_cache_proxy toggle-thumb-policy
 ```
 
+## 常用配置项（`script-opts/stream_cache_proxy.conf`）
+| 配置项 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `enabled` | `yes` | 是否启用本地共享缓存代理 |
+| `port` | `17832` | 本地代理监听端口（仅绑定 `127.0.0.1`） |
+| `max_cache_mb` | `1536` | 共享磁盘槽位缓存上限（MiB，按需占用、退出自动删除） |
+| `idle_timeout_secs` | `5` | 无活跃会话后守护进程自动退出时间（秒） |
+| `thumb_policy` | `cache_only` | `cache_only`（0 额外上游请求，防 429）或 `on_demand`（悬停未缓存区按需拉取） |
+| `prefetch_next` | `yes` | 是否开启下一集后台两阶段预缓存 |
+| `prefetch_next_mb` / `prefetch_next_idle_mb` | `16` / `768` | 起播后首阶段预取片头大小 / 当前集缓冲空闲后二阶段扩展上限（MiB，`0` 关闭二阶段） |
+| `prefetch_delay_secs` | `8` | 起播后延迟多少秒再启动下一集预缓存 |
+| `prefetch_deny_hosts` / `prefetch_allow_hosts` | 留空 | 按域名控制下一集预缓存（逗号分隔，自动匹配子域名，黑名单优先） |
+| `main_demuxer_max_bytes` / `main_demuxer_max_back_bytes` | 留空 | 留空继承 `mpv.conf`；小内存机器可设为 `128MiB` / `64MiB` |
+
 ## 推荐配置提示
 - 若部分 Emby 服务器禁止预加载下一集，可在 `script-opts/stream_cache_proxy.conf` 中配置按域名黑白名单（逗号分隔，自动匹配子域名，黑名单优先）：
   ```ini
@@ -52,6 +68,7 @@ CTRL+SHIFT+t  script-message-to stream_cache_proxy toggle-thumb-policy
   ```
 - `mpv-stream-cache` 底层本身已是按需占用的磁盘槽位缓存，推荐在 `mpv.conf` 中保持 `cache-on-disk = no`，避免同一视频被双重写入 SSD。
 - 若本机内存较小（如 8GB），可在 `script-opts/stream_cache_proxy.conf` 中设置 `main_demuxer_max_bytes=128MiB` 与 `main_demuxer_max_back_bytes=64MiB`，在省内存的同时通过本地代理毫秒级回拖已缓存进度。
+- **排障提示**：播放 HTTP/HTTPS 网络视频时按 `` ` `` 打开控制台查看 `[stream_cache_proxy]` 日志；若出现 `stream-cache binary not found`，请检查 `bin/mpv-stream-cache.exe` 目录层级是否正确或是否被杀毒软件拦截；本地文件与 `.m3u8`/`.mpd` 切片流默认不走代理。
 
 ## 致谢与协议
 - 本仓库原创 Rust 守护进程与 `scripts/stream-cache-proxy.lua` 采用 [MIT License](./LICENSE)。

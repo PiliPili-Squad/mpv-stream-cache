@@ -24,7 +24,9 @@ A local HTTP Range shared-cache proxy for mpv network streams such as Emby / 302
    - macOS (Apple Silicon): `mpv-stream-cache-macos-arm64.tar.gz`
    - macOS (Intel): `mpv-stream-cache-macos-x86_64.tar.gz`
    - Linux: `mpv-stream-cache-linux-x86_64.tar.gz`
-2. Extract `bin/`, `scripts/` (**replacing stock `thumbfast.lua`**), and `script-opts/` into your mpv config directory (`portable_config/` on Windows, `~/.config/mpv/` on macOS/Linux).
+2. Extract `bin/`, `scripts/` (**replacing stock `thumbfast.lua`** and removing any legacy `scripts/thumbfast/` folder), and `script-opts/` directly into your mpv config directory (**do not nest an extra archive root folder**):
+   - Windows: use `portable_config/` next to `mpv.exe` if present, otherwise `%APPDATA%\mpv\` (verify `<config_dir>\bin\mpv-stream-cache.exe` exists).
+   - macOS / Linux: `~/.config/mpv/`.
 3. On macOS/Linux, ensure `curl` is installed and mark the binary executable; on macOS, also clear the Gatekeeper quarantine attribute for unsigned binaries:
    ```bash
    chmod +x ~/.config/mpv/bin/mpv-stream-cache
@@ -42,6 +44,20 @@ CTRL+SHIFT+s  script-message-to stream_cache_proxy show-stats
 CTRL+SHIFT+t  script-message-to stream_cache_proxy toggle-thumb-policy
 ```
 
+## Common Configuration (`script-opts/stream_cache_proxy.conf`)
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `enabled` | `yes` | Enable/disable the local shared cache proxy |
+| `port` | `17832` | Local bind port (`127.0.0.1` only) |
+| `max_cache_mb` | `1536` | Disk-slot shared cache budget in MiB (`delete-on-close`) |
+| `idle_timeout_secs` | `5` | Daemon auto-exit idle timeout when no sessions remain (seconds) |
+| `thumb_policy` | `cache_only` | `cache_only` (zero extra upstream traffic) or `on_demand` (fetch uncached ranges on dwell) |
+| `prefetch_next` | `yes` | Enable two-stage background prefetching for the next playlist item |
+| `prefetch_next_mb` / `prefetch_next_idle_mb` | `16` / `768` | Stage-1 head prefetch / Stage-2 idle expansion target in MiB (`0` disables Stage 2) |
+| `prefetch_delay_secs` | `8` | Delay after playback start before prefetching the next episode |
+| `prefetch_deny_hosts` / `prefetch_allow_hosts` | empty | Per-domain next-episode prefetch filter (comma-separated, matches subdomains, deny wins) |
+| `main_demuxer_max_bytes` / `main_demuxer_max_back_bytes` | empty | Leave empty to inherit `mpv.conf`; low-RAM machines can set `128MiB` / `64MiB` |
+
 ## Recommended Config Tips
 - If certain Emby servers forbid next-episode preloading, configure per-domain rules in `script-opts/stream_cache_proxy.conf` (comma-separated, automatically matches subdomains, deny list takes precedence):
   ```ini
@@ -52,6 +68,7 @@ CTRL+SHIFT+t  script-message-to stream_cache_proxy toggle-thumb-policy
   ```
 - Because `mpv-stream-cache` already uses an on-demand disk-slot cache, keeping `cache-on-disk = no` in `mpv.conf` is recommended to avoid writing the same stream to your SSD twice.
 - On low-RAM machines (e.g. 8GB), set `main_demuxer_max_bytes=128MiB` and `main_demuxer_max_back_bytes=64MiB` in `script-opts/stream_cache_proxy.conf` to cap mpv memory while still seeking back instantly via the local proxy cache.
+- **Troubleshooting**: Press `` ` `` during HTTP/HTTPS playback to inspect `[stream_cache_proxy]` console logs. `stream-cache binary not found` indicates a misplaced `bin/mpv-stream-cache(.exe)` path or antivirus quarantine; local files and `.m3u8`/`.mpd` streams are intentionally bypassed.
 
 ## Credits & License
 - The original Rust daemon and `scripts/stream-cache-proxy.lua` are licensed under the [MIT License](./LICENSE).
