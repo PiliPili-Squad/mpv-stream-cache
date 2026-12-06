@@ -1,0 +1,85 @@
+name: Build Multi-Platform Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: mpv-stream-cache-windows-x86_64.zip
+            bin_name: mpv-stream-cache.exe
+            archive_type: zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: mpv-stream-cache-macos-arm64.tar.gz
+            bin_name: mpv-stream-cache
+            archive_type: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: mpv-stream-cache-macos-x86_64.tar.gz
+            bin_name: mpv-stream-cache
+            archive_type: tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: mpv-stream-cache-linux-x86_64.tar.gz
+            bin_name: mpv-stream-cache
+            archive_type: tar.gz
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Run tests (native targets)
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package release archive (Windows)
+        if: matrix.archive_type == 'zip'
+        shell: pwsh
+        run: |
+          $stage = "dist/stage"
+          New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/scripts", "$stage/script-opts" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/bin/${{ matrix.bin_name }}"
+          Copy-Item "scripts/stream-cache-proxy.lua", "scripts/thumbfast.lua" "$stage/scripts/"
+          Copy-Item "script-opts/stream_cache_proxy.conf", "script-opts/thumbfast.conf" "$stage/script-opts/"
+          Copy-Item "README.md", "README_EN.md", "LICENSE" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/${{ matrix.artifact }}" -Force
+
+      - name: Package release archive (macOS / Linux)
+        if: matrix.archive_type == 'tar.gz'
+        shell: bash
+        run: |
+          stage="dist/stage"
+          mkdir -p "$stage/bin" "$stage/scripts" "$stage/script-opts"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/bin/${{ matrix.bin_name }}"
+          chmod +x "$stage/bin/${{ matrix.bin_name }}"
+          cp scripts/stream-cache-proxy.lua scripts/thumbfast.lua "$stage/scripts/"
+          cp script-opts/stream_cache_proxy.conf script-opts/thumbfast.conf "$stage/script-opts/"
+          cp README.md README_EN.md LICENSE "$stage/"
+          tar -czf "dist/${{ matrix.artifact }}" -C "$stage" .
+
+      - name: Upload Release asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/${{ matrix.artifact }}
