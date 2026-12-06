@@ -25,7 +25,12 @@
    - macOS（Intel）：`mpv-stream-cache-macos-x86_64.tar.gz`
    - Linux：`mpv-stream-cache-linux-x86_64.tar.gz`
 2. 将压缩包内的 `bin/`、`scripts/`（**覆盖替换原版 `thumbfast.lua`**）与 `script-opts/` 解压到 mpv 配置目录（Windows 为 `portable_config/`，macOS/Linux 为 `~/.config/mpv/`）。
-3. macOS / Linux 请确认系统已安装 `curl` 且 `bin/mpv-stream-cache` 具备可执行权限（`chmod +x ~/.config/mpv/bin/mpv-stream-cache`）。
+3. macOS / Linux 请确认系统已安装 `curl` 并赋予可执行权限；macOS 首次运行未签名二进制还需解除 Gatekeeper 隔离：
+   ```bash
+   chmod +x ~/.config/mpv/bin/mpv-stream-cache
+   # 仅 macOS 需要（解除系统“无法验证开发者”拦截）：
+   xattr -d com.apple.quarantine ~/.config/mpv/bin/mpv-stream-cache
+   ```
 4. 无需修改 `uosc` / `modernz` 配置，直接播放网络视频即可生效。
 
 ## 可选快捷键（`input.conf`）

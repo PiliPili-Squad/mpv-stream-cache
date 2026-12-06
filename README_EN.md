@@ -25,7 +25,12 @@ A local HTTP Range shared-cache proxy for mpv network streams such as Emby / 302
    - macOS (Intel): `mpv-stream-cache-macos-x86_64.tar.gz`
    - Linux: `mpv-stream-cache-linux-x86_64.tar.gz`
 2. Extract `bin/`, `scripts/` (**replacing stock `thumbfast.lua`**), and `script-opts/` into your mpv config directory (`portable_config/` on Windows, `~/.config/mpv/` on macOS/Linux).
-3. On macOS/Linux, ensure `curl` is installed and `bin/mpv-stream-cache` is executable (`chmod +x ~/.config/mpv/bin/mpv-stream-cache`).
+3. On macOS/Linux, ensure `curl` is installed and mark the binary executable; on macOS, also clear the Gatekeeper quarantine attribute for unsigned binaries:
+   ```bash
+   chmod +x ~/.config/mpv/bin/mpv-stream-cache
+   # macOS only (clears "unverified developer" Gatekeeper block):
+   xattr -d com.apple.quarantine ~/.config/mpv/bin/mpv-stream-cache
+   ```
 4. Works out of the box with `uosc` / `modernz` — no OSC changes required.
 
 ## Optional Keybindings (`input.conf`)
