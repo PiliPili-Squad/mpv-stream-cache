@@ -10,8 +10,13 @@ A local HTTP Range shared-cache proxy for mpv network streams such as Emby / 302
 
 ## Features
 - **Zero-Traffic Cached Thumbnails**: Shares a local `127.0.0.1` disk-slot cache (`delete-on-close`, zero leftover files on exit) between main playback and `thumbfast`. In `cache_only` mode, thumbnails never issue extra upstream requests.
-- **Two-Stage Next-Episode Prefetching**: Read-only next-playlist detection (never mutates mpv's playlist, keeping `embyToLocalPlayer` / `etlp` progress sync and 50% 302 redirect replacement intact). Prefetches head + tail index after 8s, then expands up to `max_cache_mb / 2` once the current episode's demuxer cache becomes idle. Uses a priority-5 `on_load` fast path before `ytdl_hook` for millisecond episode switches.
+- **Two-Stage Next-Episode Prefetching (with Per-Domain Allow/Deny Lists)**: Read-only next-playlist detection (never mutates mpv's playlist, keeping `embyToLocalPlayer` / `etlp` progress sync and 50% 302 redirect replacement intact). Prefetches head + tail index after 8s, then expands up to `max_cache_mb / 2` once the current episode's demuxer cache becomes idle. Uses a priority-5 `on_load` fast path before `ytdl_hook` for millisecond episode switches, and supports `prefetch_deny_hosts` / `prefetch_allow_hosts` to disable prefetching on strict Emby servers.
 - **Long-Pause & Disconnect Self-Healing**: Periodic async heartbeats prevent active sessions from expiring while paused/minimized, with automatic daemon/session recovery and `thumbfast` worker refresh.
+
+## Requirements
+- **mpv**: LuaJIT-enabled build is recommended on Windows for `thumbfast`'s `direct_io=yes`.
+- **`curl` (Required)**: Pre-installed on Windows 10/11 and macOS; install `curl` manually on minimal Linux distros.
+- **`thumbfast`-compatible OSC (Recommended)**: e.g., `uosc` or `modernz` (without one, next-episode prefetching still works, but no timeline thumbnail UI is displayed).
 
 ## Installation (Windows / macOS / Linux)
 1. Download the archive for your platform from [GitHub Releases](https://github.com/PiliPili-Squad/mpv-stream-cache/releases) (or build locally with `cargo build --release`):
@@ -33,6 +38,13 @@ CTRL+SHIFT+t  script-message-to stream_cache_proxy toggle-thumb-policy
 ```
 
 ## Recommended Config Tips
+- If certain Emby servers forbid next-episode preloading, configure per-domain rules in `script-opts/stream_cache_proxy.conf` (comma-separated, automatically matches subdomains, deny list takes precedence):
+  ```ini
+  # Disable next-episode prefetching on specific domains (current episode thumbnails still work)
+  prefetch_deny_hosts=strict.example.com,ban.example.org
+  # Or restrict prefetching strictly to allowlisted domains (empty = allow all except deny list)
+  prefetch_allow_hosts=
+  ```
 - Because `mpv-stream-cache` already uses an on-demand disk-slot cache, keeping `cache-on-disk = no` in `mpv.conf` is recommended to avoid writing the same stream to your SSD twice.
 - On low-RAM machines (e.g. 8GB), set `main_demuxer_max_bytes=128MiB` and `main_demuxer_max_back_bytes=64MiB` in `script-opts/stream_cache_proxy.conf` to cap mpv memory while still seeking back instantly via the local proxy cache.
 

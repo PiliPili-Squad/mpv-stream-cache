@@ -25,6 +25,8 @@ local opts = {
     prefetch_next_mb = 16,
     prefetch_next_idle_mb = 768,
     prefetch_delay_secs = 8,
+    prefetch_allow_hosts = "",
+    prefetch_deny_hosts = "",
 }
 options.read_options(opts, "stream_cache_proxy")
 
@@ -525,6 +527,59 @@ local function should_proxy_url(url)
     return true
 end
 
+local function extract_url_host(url)
+    if type(url) ~= "string" then return nil end
+    local authority = url:match("^https?://([^/?#]+)")
+    if not authority then return nil end
+    -- Strip optional userinfo@
+    authority = authority:gsub("^[^@]+@", "")
+    -- IPv6 literal [::1]:port or hostname:port
+    local host = authority:match("^%[([^%]]+)%]") or authority:match("^([^:]+)")
+    return host and host:lower() or nil
+end
+
+local function parse_host_rules(csv)
+    local rules = {}
+    if type(csv) ~= "string" or csv == "" then
+        return rules
+    end
+    for item in csv:gmatch("[^,;]+") do
+        local r = item:match("^%s*(.-)%s*$"):lower()
+        r = r:gsub("^%*+%.", ""):gsub("^%.", "")
+        if r ~= "" then
+            rules[#rules + 1] = r
+        end
+    end
+    return rules
+end
+
+local function host_matches_any(host, rules)
+    if not host or #rules == 0 then
+        return false
+    end
+    for _, rule in ipairs(rules) do
+        if host == rule or host:sub(-(#rule + 1)) == ("." .. rule) then
+            return true
+        end
+    end
+    return false
+end
+
+local prefetch_allow_rules = parse_host_rules(opts.prefetch_allow_hosts)
+local prefetch_deny_rules = parse_host_rules(opts.prefetch_deny_hosts)
+
+local function is_prefetch_allowed_for_urls(next_url, active_upstream_url)
+    local next_host = extract_url_host(next_url)
+    local active_host = extract_url_host(active_upstream_url)
+    if host_matches_any(next_host, prefetch_deny_rules) or host_matches_any(active_host, prefetch_deny_rules) then
+        return false
+    end
+    if #prefetch_allow_rules > 0 then
+        return host_matches_any(next_host, prefetch_allow_rules) or host_matches_any(active_host, prefetch_allow_rules)
+    end
+    return true
+end
+
 local function collect_headers()
     local headers = {}
     local ua = mp.get_property("user-agent")
@@ -605,6 +660,10 @@ local function start_prefetch_next()
     local next_url = next_item and next_item.filename
     local next_title = next_item and next_item.title
     if not next_url or next_url == "" or not should_proxy_url(next_url) then
+        clear_prefetched_session(false)
+        return
+    end
+    if not is_prefetch_allowed_for_urls(next_url, active_entry.upstream_url) then
         clear_prefetched_session(false)
         return
     end
