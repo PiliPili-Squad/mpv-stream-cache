@@ -113,8 +113,11 @@ local function exclude(extension, tab)
 end
 
 local function need_ignore(tab, val)
-    for index, element in ipairs(tab) do
-        if string.find(val, element) then
+    if type(tab) ~= "table" or type(val) ~= "string" then
+        return false
+    end
+    for _, element in ipairs(tab) do
+        if type(element) == "string" and element ~= "" and string.find(val, element, 1, true) then
             return true
         end
     end
@@ -197,6 +200,15 @@ end
 
 local file = nil
 local file_bytes = 0
+local bitmap_overlay_drawn = false
+
+local function close_ipc_file()
+    if file then
+        pcall(function() file:close() end)
+        file = nil
+    end
+    file_bytes = 0
+end
 local spawned = false
 local disabled = false
 local force_disabled = false
@@ -273,9 +285,14 @@ while [[ $# -ne 0 ]]; do case $1 in --mpv-ipc-fd=*) MPV_IPC_FD=${1/--mpv-ipc-fd=
 if echo "print-text thumbfast" >&"$MPV_IPC_FD"; then echo -n > "$MPV_IPC_PATH"; tail -f "$MPV_IPC_PATH" >&"$MPV_IPC_FD" & while read -r -u "$MPV_IPC_FD" 2>/dev/null; do :; done; fi
 ]=]
 
+local spawn_started_at = nil
+local remove_bitmap_overlay
+local is_network_stream
+local show_status_overlay
+local seek_timer
 local cached_ranges = {}
 local ext_blacklist = split(options.blacklist_ext)
-local excluded_dir = mp.utils.parse_json(options.excluded_dir)
+local excluded_dir = mp.utils.parse_json(options.excluded_dir) or {}
 
 local function get_os()
     local raw_os_name = ""
@@ -338,7 +355,8 @@ end
 
 if options.thumbnail == "" then
     if os_name == "windows" then
-        options.thumbnail = os.getenv("TEMP").."\\thumbfast.out"
+        local temp_dir = os.getenv("TEMP") or os.getenv("TMP") or "."
+        options.thumbnail = temp_dir.."\\thumbfast.out"
     else
         options.thumbnail = "/tmp/thumbfast.out"
     end
@@ -526,6 +544,7 @@ local function spawn(time)
     end
 
     remove_thumbnail_files()
+    close_ipc_file()
 
     local vid = properties["vid"]
     has_vid = vid or 0
@@ -598,7 +617,7 @@ local function spawn(time)
             script_written = true
             script:write(string.format(client_script, options.socket))
             script:close()
-            subprocess({"chmod", "+x", client_script_path}, true)
+            subprocess({"chmod", "+x", client_script_path}, false)
             table.insert(args, "--scripts="..client_script_path)
         end
     else
@@ -629,6 +648,7 @@ local function spawn(time)
                 spawn_waiting = false
                 spawned_thumb_url = nil
                 seek_dispatched_at = nil
+                close_ipc_file()
             end
             if is_current and was_waiting and show_thumbnail and is_network_stream() then
                 file_timer:kill()
@@ -698,15 +718,18 @@ local function run(command)
             file = io.open("\\\\.\\pipe\\"..options.socket, "r+b")
         end
     elseif pre_0_33_0 then
-        subprocess({"/usr/bin/env", "sh", "-c", "echo '" .. command .. "' | socat - " .. options.socket})
+        subprocess({"/usr/bin/env", "sh", "-c", 'printf "%s\\n" "$1" | socat - "$2"', "_", command, options.socket})
         return
     elseif not file then
         file = io.open(options.socket, "r+")
     end
     if file then
-        file_bytes = file:seek("end")
-        file:write(command_n)
-        file:flush()
+        file_bytes = file:seek("end") or 0
+        local wok = file:write(command_n)
+        local fok = wok and file:flush()
+        if not wok or not fok then
+            close_ipc_file()
+        end
     end
 end
 
@@ -718,9 +741,10 @@ local function clear_status_overlay()
     end
 end
 
-local function remove_bitmap_overlay()
-    if script_name then return end
-    if pre_0_30_0 then
+remove_bitmap_overlay = function(sync)
+    if script_name and not bitmap_overlay_drawn then return end
+    bitmap_overlay_drawn = false
+    if sync or pre_0_30_0 then
         mp.command_native({"overlay-remove", options.overlay_id})
     else
         mp.command_native_async({"overlay-remove", options.overlay_id}, function() end)
@@ -738,6 +762,7 @@ local function draw(w, h, script, bgra_path)
     clear_status_overlay()
     local path = bgra_path or (options.thumbnail..".bgra")
     if x ~= nil then
+        bitmap_overlay_drawn = true
         if pre_0_30_0 then
             mp.command_native({"overlay-add", options.overlay_id, x, y, path, 0, "bgra", w, h, (4*w)})
         elseif has_video_colorspace and not rtx_hdr and not dovi_p5 then
@@ -787,11 +812,11 @@ local function move_file(from, to)
     os.rename(from, to)
 end
 
-local function is_network_stream()
+is_network_stream = function()
     return properties["demuxer-via-network"] == true or is_protocol(properties["path"])
 end
 
-local function show_status_overlay(text)
+show_status_overlay = function(text)
     if properties["user-data/visual_bookmark/open"] then return end
     if not status_overlay or not is_network_stream() then return end
     if x == nil or y == nil then return end
@@ -927,9 +952,18 @@ local function is_time_cached(target_time)
     return false
 end
 
+local function is_uncached_on_demand_seek(target_t)
+    return is_network_stream()
+        and properties["user-data/stream-cache/thumb-policy"] == "on_demand"
+        and target_t ~= nil
+        and not is_time_cached(target_t)
+end
+
 local function seek(fast)
     if last_seek_time then
-        local force_fast = fast or (is_network_stream() and options.network_fast_seek_only)
+        local force_fast = fast
+            or (is_network_stream() and options.network_fast_seek_only)
+            or is_uncached_on_demand_seek(last_seek_time)
         os.remove(options.thumbnail)
         dispatched_seek_time = last_seek_time
         last_ready_seek_time = nil
@@ -951,29 +985,18 @@ seek_timer = mp.add_periodic_timer(seek_period, function()
         seek_period_counter = 1
     else
         if seek_period_counter == 2 then
-            if is_network_stream() and options.network_fast_seek_only then
-                seek_timer:kill()
-                if options.frame_cache_enabled
-                    and show_thumbnail
-                    and dispatched_seek_time ~= nil
-                    and dispatched_seek_time == last_seek_time
-                    and last_ready_seek_time == dispatched_seek_time
-                    and real_w and real_h then
-                    frame_cache_put(dispatched_seek_time, options.thumbnail..".bgra", real_w, real_h)
-                end
-            elseif allow_fast_seek then
-                seek_timer:kill()
+            seek_timer:kill()
+            local skip_exact = (is_network_stream() and options.network_fast_seek_only)
+                or is_uncached_on_demand_seek(last_seek_time)
+            if allow_fast_seek and not skip_exact then
                 seek()
-            else
-                seek_timer:kill()
-                if options.frame_cache_enabled
-                    and show_thumbnail
-                    and dispatched_seek_time ~= nil
-                    and dispatched_seek_time == last_seek_time
-                    and last_ready_seek_time == dispatched_seek_time
-                    and real_w and real_h then
-                    frame_cache_put(dispatched_seek_time, options.thumbnail..".bgra", real_w, real_h)
-                end
+            elseif options.frame_cache_enabled
+                and show_thumbnail
+                and dispatched_seek_time ~= nil
+                and dispatched_seek_time == last_seek_time
+                and last_ready_seek_time == dispatched_seek_time
+                and real_w and real_h then
+                frame_cache_put(dispatched_seek_time, options.thumbnail..".bgra", real_w, real_h)
             end
         else seek_period_counter = seek_period_counter + 1 end
     end
@@ -1046,11 +1069,15 @@ file_timer = mp.add_periodic_timer(file_check_period, function()
     end
     if show_thumbnail and spawned and is_network_stream() then
         local now_t = mp.get_time()
-        local stalled_initial = spawn_waiting and spawn_started_at and (now_t - spawn_started_at) > 3.0
+        local is_on_demand = properties["user-data/stream-cache/thumb-policy"] == "on_demand"
+        local initial_limit = is_on_demand and 8.0 or 3.0
+        local seek_limit = is_on_demand and 8.0 or 2.5
+        local stalled_initial = spawn_waiting and spawn_started_at and (now_t - spawn_started_at) > initial_limit
         local stalled_seek = (not spawn_waiting) and (last_ready_seek_time == nil)
-            and seek_dispatched_at and (now_t - seek_dispatched_at) > 2.5
+            and seek_dispatched_at and (now_t - seek_dispatched_at) > seek_limit
         if stalled_initial or stalled_seek then
             run("quit")
+            close_ipc_file()
             spawned = false
             spawn_waiting = false
             spawned_thumb_url = nil
@@ -1059,7 +1086,6 @@ file_timer = mp.add_periodic_timer(file_check_period, function()
                 network_stall_retries = network_stall_retries + 1
                 mp.msg.warn("thumbfast: network subprocess stalled without output, restarting")
                 spawn(last_seek_time)
-                request_seek()
             else
                 mp.msg.warn("thumbfast: network thumbnail timed out without output")
                 file_timer:kill()
@@ -1136,6 +1162,7 @@ local function quit()
         return
     end
     run("quit")
+    close_ipc_file()
     spawned = false
     spawn_waiting = false
     spawned_thumb_url = nil
@@ -1164,17 +1191,30 @@ local function on_dwell_timeout()
         end
         activity_timer:resume()
     end
-    if spawned and spawn_waiting and is_network_stream() and spawn_started_at
-        and (mp.get_time() - spawn_started_at) > 3.0 then
-        mp.msg.warn("thumbfast: network subprocess stalled without output, restarting")
-        run("quit")
-        spawned = false
-        spawn_waiting = false
-        spawned_thumb_url = nil
+    if spawned and is_network_stream() then
+        local now_t = mp.get_time()
+        local is_on_demand = properties["user-data/stream-cache/thumb-policy"] == "on_demand"
+        local initial_limit = is_on_demand and 8.0 or 3.0
+        local seek_limit = is_on_demand and 8.0 or 2.5
+        local stalled_initial = spawn_waiting and spawn_started_at and (now_t - spawn_started_at) > initial_limit
+        local stalled_seek = (not spawn_waiting) and (last_ready_seek_time == nil)
+            and seek_dispatched_at and (now_t - seek_dispatched_at) > seek_limit
+        if stalled_initial or stalled_seek then
+            mp.msg.warn("thumbfast: network subprocess stalled without output, restarting")
+            run("quit")
+            close_ipc_file()
+            spawned = false
+            spawn_waiting = false
+            spawned_thumb_url = nil
+            seek_dispatched_at = nil
+        end
     end
     -- Do not call draw() here so stale .bgra does not cover the "加载中…" status hint
-    if not spawned then spawn(target_time) end
-    request_seek()
+    if not spawned then
+        spawn(target_time)
+    else
+        request_seek()
+    end
     if not file_timer:is_enabled() then file_timer:resume() end
 end
 
@@ -1225,10 +1265,13 @@ local function thumb(time, r_x, r_y, script)
         if policy == "on_demand" then
             -- Keep an already-dispatched on_demand fetch alive if time did not change
             if time == last_seek_time and show_thumbnail and not dwell_timer:is_enabled() then
+                local pos_changed = (last_x ~= x or last_y ~= y)
                 last_x = x
                 last_y = y
                 if status_overlay_visible then
                     show_status_overlay("加载中…")
+                elseif pos_changed and real_w and real_h then
+                    draw(real_w, real_h, script)
                 end
                 return
             end
@@ -1290,22 +1333,29 @@ local function thumb(time, r_x, r_y, script)
         local proxy_url_changed = current_proxy_url and current_proxy_url ~= ""
             and spawned_thumb_url ~= current_proxy_url
         local now_t = mp.get_time()
-        local stalled_initial = spawn_waiting and spawn_started_at and (now_t - spawn_started_at) > 3.0
+        local is_on_demand = properties["user-data/stream-cache/thumb-policy"] == "on_demand"
+        local initial_limit = is_on_demand and 8.0 or 3.0
+        local seek_limit = is_on_demand and 8.0 or 2.5
+        local stalled_initial = spawn_waiting and spawn_started_at and (now_t - spawn_started_at) > initial_limit
         local stalled_seek = (not spawn_waiting) and (last_ready_seek_time == nil)
-            and seek_dispatched_at and (now_t - seek_dispatched_at) > 2.5
+            and seek_dispatched_at and (now_t - seek_dispatched_at) > seek_limit
         if proxy_url_changed or stalled_initial or stalled_seek then
             mp.msg.warn(proxy_url_changed
                 and "thumbfast: proxy thumb-url changed, restarting worker"
                 or "thumbfast: network subprocess stalled without output, restarting")
             run("quit")
+            close_ipc_file()
             spawned = false
             spawn_waiting = false
             spawned_thumb_url = nil
             seek_dispatched_at = nil
         end
     end
-    if not spawned then spawn(time) end
-    request_seek()
+    if not spawned then
+        spawn(time)
+    else
+        request_seek()
+    end
     if not file_timer:is_enabled() then file_timer:resume() end
 end
 
@@ -1422,7 +1472,9 @@ local function file_load()
     if spawned then
         run("quit")
     end
+    close_ipc_file()
     clear()
+    remove_bitmap_overlay(true)
     clear_status_overlay()
     clear_frame_cache()
     prewarm_triggered = false
@@ -1452,6 +1504,7 @@ local function shutdown()
     clear_frame_cache()
     run("quit")
     remove_thumbnail_files()
+    close_ipc_file()
     if os_name ~= "windows" then
         os.remove(options.socket)
         os.remove(options.socket..".run")
@@ -1475,7 +1528,6 @@ mp.observe_property("display-hidpi-scale", "native", update_property_dirty)
 mp.observe_property("video-out-params", "native", update_property_dirty)
 mp.observe_property("video-params", "native", update_property_dirty)
 mp.observe_property("vf", "native", update_property_dirty)
-mp.observe_property("tone-mapping", "native", update_property_dirty)
 mp.observe_property("cache", "native", update_property)
 mp.observe_property("demuxer-via-network", "native", update_property)
 mp.observe_property('demuxer-cache-state', 'native', function(name, value)
@@ -1492,6 +1544,7 @@ mp.observe_property("user-data/stream-cache/thumb-url", "native", function(name,
         if spawned and spawned_thumb_url ~= value then
             mp.msg.info("thumbfast: proxy thumb-url changed, restarting worker")
             run("quit")
+            close_ipc_file()
             spawned = false
             spawn_waiting = false
             spawned_thumb_url = nil
@@ -1501,7 +1554,6 @@ mp.observe_property("user-data/stream-cache/thumb-url", "native", function(name,
         if not spawned and show_thumbnail and last_seek_time ~= nil then
             clear_status_overlay()
             spawn(last_seek_time)
-            request_seek()
             if not file_timer:is_enabled() then file_timer:resume() end
             return
         end

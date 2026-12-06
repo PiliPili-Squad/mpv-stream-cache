@@ -14,7 +14,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
 
 #[derive(Clone)]
 struct AppState {
@@ -367,16 +366,18 @@ async fn main() {
         }
     };
     let actual_port = listener.local_addr().unwrap().port();
-    let manager = Arc::new(SessionManager::new(cli.max_cache_mb * 1024 * 1024));
+    let manager = Arc::new(SessionManager::new(
+        cli.max_cache_mb.saturating_mul(1024 * 1024),
+    ));
     let state = AppState {
         manager: Arc::clone(&manager),
         port: actual_port,
     };
 
-    let shutdown_notify = Arc::new(Notify::new());
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut shutdown_timeout_rx = shutdown_tx.subscribe();
     {
         let mgr = Arc::clone(&manager);
-        let notify = Arc::clone(&shutdown_notify);
         let timeout = Duration::from_secs(cli.idle_timeout_secs);
         let stale_ttl = Duration::from_secs(cli.idle_timeout_secs.max(60) * 5);
         tokio::spawn(async move {
@@ -388,7 +389,7 @@ async fn main() {
                     && mgr.session_count() == 0
                     && mgr.idle_duration() >= timeout
                 {
-                    notify.notify_one();
+                    let _ = shutdown_tx.send(true);
                     break;
                 }
             }
@@ -396,12 +397,18 @@ async fn main() {
     }
 
     let app = build_router(state);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_notify.notified().await;
-        })
-        .await
-        .ok();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let _ = shutdown_rx.wait_for(|&v| v).await;
+    });
+    tokio::select! {
+        _ = server => {}
+        _ = async {
+            let _ = shutdown_timeout_rx.wait_for(|&v| v).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        } => {
+            eprintln!("mpv-stream-cache: graceful shutdown timed out after 5s, forcing exit");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -409,6 +416,7 @@ mod integration_tests {
     use super::*;
     use bytes::Bytes;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
 
     /// Spawns a mock Emby 302 server -> signed CDN range server (12 MiB) and verifies:
     /// 1. 302 redirect is followed and cached.
@@ -1185,6 +1193,7 @@ mod integration_tests {
                 "axum",
                 "bytes",
                 "futures-util",
+                "libc",
                 "reqwest",
                 "serde",
                 "serde_json",
@@ -2028,5 +2037,136 @@ mod integration_tests {
         assert_eq!(pf_noop.status(), StatusCode::ACCEPTED);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_after_stage1 + 2);
+    }
+
+    #[tokio::test]
+    async fn test_harden_preferred_sid_cache_isolation_and_truncation_safety() {
+        // 1. preferred_sid reuse + conflict fallback + cache_sid isolation on unregister
+        let mgr = Arc::new(SessionManager::new(16 * 1024 * 1024));
+        let req1 = RegisterRequest {
+            url: "http://127.0.0.1:9/a.mp4".to_string(),
+            upstream_proxy: None,
+            headers: std::collections::HashMap::new(),
+            thumb_policy: ThumbPolicy::CacheOnly,
+            preferred_sid: Some(42),
+        };
+        let s1 = mgr.register(req1).unwrap();
+        assert_eq!(s1.id, 42);
+        let csid1 = s1.cache_sid;
+        mgr.cache.put(csid1, 0, Bytes::from(vec![7u8; 1024]), true);
+
+        // Registering with an occupied preferred_sid must allocate a new sid
+        let req_conflict = RegisterRequest {
+            url: "http://127.0.0.1:9/b.mp4".to_string(),
+            upstream_proxy: None,
+            headers: std::collections::HashMap::new(),
+            thumb_policy: ThumbPolicy::CacheOnly,
+            preferred_sid: Some(42),
+        };
+        let s_conflict = mgr.register(req_conflict).unwrap();
+        assert_ne!(s_conflict.id, 42);
+        assert!(s_conflict.id > 42);
+
+        // Unregister sid=42 and immediately re-register preferred_sid=42
+        assert!(mgr.unregister(42));
+        assert!(s1.is_unregistered());
+        assert!(mgr.cache.get(csid1, 0).is_none());
+
+        let req2 = RegisterRequest {
+            url: "http://127.0.0.1:9/a2.mp4".to_string(),
+            upstream_proxy: None,
+            headers: std::collections::HashMap::new(),
+            thumb_policy: ThumbPolicy::CacheOnly,
+            preferred_sid: Some(42),
+        };
+        let s2 = mgr.register(req2).unwrap();
+        assert_eq!(s2.id, 42);
+        assert_ne!(s2.cache_sid, csid1);
+        mgr.cache.put(s2.cache_sid, 0, Bytes::from(vec![9u8; 1024]), true);
+
+        // Removing old cache_sid must not affect new session sharing sid=42
+        mgr.cache.remove_session(csid1);
+        assert!(mgr.cache.get(s2.cache_sid, 0).is_some());
+
+        // 2. Upstream returning short body on edge chunk must NOT be cached and must NOT underflow
+        let up_app = Router::new().route(
+            "/short.mp4",
+            get(|headers: HeaderMap| async move {
+                let range = headers
+                    .get(header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if range == "bytes=0-0" {
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_RANGE, "bytes 0-0/2097152")
+                        .header(header::CONTENT_LENGTH, "1")
+                        .body(Body::from(vec![0u8; 1]))
+                        .unwrap()
+                } else {
+                    // Truncated 512 KiB instead of full 1 MiB chunk
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_RANGE, "bytes 0-524287/2097152")
+                        .header(header::CONTENT_LENGTH, "524288")
+                        .body(Body::from(vec![1u8; 524288]))
+                        .unwrap()
+                }
+            }),
+        );
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(up_listener, up_app).await.ok();
+        });
+
+        let proxy_mgr = Arc::new(SessionManager::new(16 * 1024 * 1024));
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_app = build_router(AppState {
+            manager: Arc::clone(&proxy_mgr),
+            port: proxy_port,
+        });
+        tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app).await.ok();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let reg_bytes = client
+            .post(format!("http://127.0.0.1:{proxy_port}/api/register"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::json!({
+                    "url": format!("http://127.0.0.1:{up_port}/short.mp4"),
+                    "thumb_policy": "cache_only",
+                    "preferred_sid": 7
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let reg: serde_json::Value = serde_json::from_slice(&reg_bytes).unwrap();
+        assert_eq!(reg["sid"].as_u64(), Some(7));
+
+        // Probe metadata via HEAD (role=main)
+        let head = client
+            .head(reg["main_url"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+
+        // Request second half of chunk 0 via thumb: short upstream chunk must return 503 (no panic/underflow)
+        let thumb_resp = client
+            .get(reg["thumb_url"].as_str().unwrap())
+            .header(header::RANGE, "bytes=600000-700000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(thumb_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

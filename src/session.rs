@@ -12,17 +12,12 @@ use tokio::sync::{mpsc, watch, Notify};
 
 pub const ON_DEMAND_MAX_CHUNKS: u64 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThumbPolicy {
+    #[default]
     CacheOnly,
     OnDemand,
-}
-
-impl Default for ThumbPolicy {
-    fn default() -> Self {
-        Self::CacheOnly
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -34,10 +29,14 @@ pub struct RegisterRequest {
     pub headers: HashMap<String, String>,
     #[serde(default)]
     pub thumb_policy: ThumbPolicy,
+    #[serde(default)]
+    pub preferred_sid: Option<u64>,
 }
 
 pub struct Session {
     pub id: u64,
+    pub cache_sid: u64,
+    unregistered: AtomicBool,
     pub original_url: String,
     pub resolved_url: RwLock<Option<String>>,
     pub content_length: AtomicU64,
@@ -66,7 +65,12 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(id: u64, req: RegisterRequest, cache: Arc<ChunkCache>) -> Result<Self, String> {
+    pub fn new(
+        id: u64,
+        cache_sid: u64,
+        req: RegisterRequest,
+        cache: Arc<ChunkCache>,
+    ) -> Result<Self, String> {
         let mut header_map = HeaderMap::new();
         let mut has_ua = false;
         for (k, v) in req.headers {
@@ -87,6 +91,7 @@ impl Session {
         let proxy_url = resolve_proxy(req.upstream_proxy.as_deref());
         let mut builder = Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::limited(10));
 
@@ -104,6 +109,8 @@ impl Session {
 
         Ok(Self {
             id,
+            cache_sid,
+            unregistered: AtomicBool::new(false),
             original_url: req.url,
             resolved_url: RwLock::new(None),
             content_length: AtomicU64::new(0),
@@ -153,6 +160,26 @@ impl Session {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *t = Instant::now();
+    }
+
+    pub fn mark_unregistered(&self) {
+        self.unregistered.store(true, Ordering::Release);
+    }
+
+    pub fn is_unregistered(&self) -> bool {
+        self.unregistered.load(Ordering::Acquire)
+    }
+
+    async fn put_chunk_async(&self, chunk_idx: u64, data: Bytes, pinned: bool) {
+        if self.is_unregistered() {
+            return;
+        }
+        self.cache
+            .put_async(self.cache_sid, chunk_idx, data, pinned)
+            .await;
+        if self.is_unregistered() {
+            self.cache.remove_session(self.cache_sid);
+        }
     }
 
     pub fn cancel_prefetch(&self) {
@@ -288,7 +315,7 @@ impl Session {
                 if should_stop() {
                     return;
                 }
-                if self.cache.get(self.id, chunk_idx).is_some() {
+                if self.cache.get_async(self.cache_sid, chunk_idx).await.is_some() {
                     continue;
                 }
                 let notified = self.prefetch_cancel_notify.notified();
@@ -310,8 +337,8 @@ impl Session {
                     return;
                 }
                 if should_stop() {
-                    if !manager.contains(self.id) {
-                        self.cache.remove_session(self.id);
+                    if !manager.contains(self.id) || self.is_unregistered() {
+                        self.cache.remove_session(self.cache_sid);
                     }
                     return;
                 }
@@ -447,6 +474,10 @@ impl Session {
             }
         }
 
+        if total == 0 {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+
         self.content_length.store(total, Ordering::Relaxed);
         self.metadata_ready.store(true, Ordering::Release);
         Ok(total)
@@ -534,7 +565,7 @@ impl Session {
             let mut pos = start;
             while pos <= end {
                 let chunk_idx = pos / CHUNK_SIZE;
-                if let Some(chunk) = session.cache.get(session.id, chunk_idx) {
+                if let Some(chunk) = session.cache.get_async(session.cache_sid, chunk_idx).await {
                     let offset_in_chunk = (pos % CHUNK_SIZE) as usize;
                     if offset_in_chunk < chunk.len() {
                         let remain_in_req = (end - pos + 1) as usize;
@@ -631,7 +662,7 @@ impl Session {
                         if cur_chunk_buf.len() == expected_chunk_len && expected_chunk_len > 0 {
                             let frozen = cur_chunk_buf.split().freeze();
                             let pinned = ChunkCache::is_edge_chunk(cur_chunk_idx, total_size);
-                            session.cache.put(session.id, cur_chunk_idx, frozen, pinned);
+                            session.put_chunk_async(cur_chunk_idx, frozen, pinned).await;
                             cur_chunk_idx += 1;
                             // If downstream already disconnected, stop immediately once we finish
                             // completing the in-progress edge/near-complete chunk.
@@ -642,6 +673,9 @@ impl Session {
                     }
 
                     if downstream_closed {
+                        if session.is_unregistered() {
+                            return;
+                        }
                         // Only finish the current in-progress chunk if it is an edge chunk
                         // (container header/moov/Cues) or nearly complete (<= 256 KiB left).
                         let expected = expected_len_for_chunk(cur_chunk_idx, total_size) as usize;
@@ -657,16 +691,6 @@ impl Session {
                     }
                 }
 
-                // If stream ended naturally at EOF with a partial final chunk, cache it
-                if !cur_chunk_buf.is_empty() {
-                    let expected = expected_len_for_chunk(cur_chunk_idx, total_size) as usize;
-                    if cur_chunk_buf.len() == expected {
-                        let frozen = cur_chunk_buf.freeze();
-                        let pinned = ChunkCache::is_edge_chunk(cur_chunk_idx, total_size);
-                        session.cache.put(session.id, cur_chunk_idx, frozen, pinned);
-                    }
-                }
-
                 // Break if upstream finished early to avoid spinning
                 if pos <= end {
                     break;
@@ -679,7 +703,7 @@ impl Session {
 
     /// Fetches a single aligned 1MiB chunk from upstream and stores it in the shared cache.
     async fn fetch_single_chunk(&self, chunk_idx: u64, total_size: u64) -> Result<Bytes, StatusCode> {
-        if let Some(hit) = self.cache.get(self.id, chunk_idx) {
+        if let Some(hit) = self.cache.get_async(self.cache_sid, chunk_idx).await {
             return Ok(hit);
         }
         let chunk_start = chunk_idx * CHUNK_SIZE;
@@ -699,21 +723,42 @@ impl Session {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
 
-        let body = resp.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-        if body.is_empty() {
+        let expected_usize = expected_len as usize;
+        let mut buf = BytesMut::with_capacity(expected_usize);
+        let mut stream = resp.bytes_stream();
+        while let Some(item) = stream.next().await {
+            let bytes = item.map_err(|_| StatusCode::BAD_GATEWAY)?;
+            if bytes.is_empty() {
+                continue;
+            }
+            let remain = expected_usize.saturating_sub(buf.len());
+            if remain == 0 {
+                break;
+            }
+            let take = bytes.len().min(remain);
+            buf.extend_from_slice(&bytes[..take]);
+            if buf.len() >= expected_usize {
+                break;
+            }
+        }
+        drop(stream);
+
+        if buf.len() != expected_usize {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
+
+        let body = buf.freeze();
         let pinned = ChunkCache::is_edge_chunk(chunk_idx, total_size);
-        self.cache.put(self.id, chunk_idx, body.clone(), pinned);
+        self.put_chunk_async(chunk_idx, body.clone(), pinned).await;
         Ok(body)
     }
 
-    fn collect_cached_chunks(&self, start_chunk: u64, end: u64) -> (Vec<(u64, Bytes)>, u64) {
+    async fn collect_cached_chunks(&self, start_chunk: u64, end: u64) -> (Vec<(u64, Bytes)>, u64) {
         let mut cached_chunks: Vec<(u64, Bytes)> = Vec::new();
         let mut cidx = start_chunk;
         let mut actual_end = 0;
         loop {
-            let Some(chunk) = self.cache.get(self.id, cidx) else {
+            let Some(chunk) = self.cache.get_async(self.cache_sid, cidx).await else {
                 break;
             };
             let chunk_base = cidx * CHUNK_SIZE;
@@ -774,8 +819,11 @@ impl Session {
     ) -> Result<(u64, mpsc::Receiver<Result<Bytes, std::io::Error>>), StatusCode> {
         let start_chunk = start / CHUNK_SIZE;
 
-        let (mut cached_chunks, mut actual_end) = self.collect_cached_chunks(start_chunk, end);
+        let (mut cached_chunks, mut actual_end) = self.collect_cached_chunks(start_chunk, end).await;
         if !cached_chunks.is_empty() {
+            if actual_end < start {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
             self.thumb_hits.fetch_add(1, Ordering::Relaxed);
             return Ok((
                 actual_end,
@@ -797,7 +845,7 @@ impl Session {
                 }
             }
 
-            if cached_chunks.is_empty() {
+            if cached_chunks.is_empty() || actual_end < start {
                 self.thumb_misses.fetch_add(1, Ordering::Relaxed);
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
@@ -851,8 +899,11 @@ impl Session {
         }
 
         // Secondary cache check after acquiring lock
-        let (rechecked_chunks, rechecked_end) = self.collect_cached_chunks(start_chunk, end);
+        let (rechecked_chunks, rechecked_end) = self.collect_cached_chunks(start_chunk, end).await;
         if !rechecked_chunks.is_empty() {
+            if rechecked_end < start {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
             self.thumb_hits.fetch_add(1, Ordering::Relaxed);
             return Ok((
                 rechecked_end,
@@ -949,7 +1000,7 @@ impl Session {
             }
             let chunk_bytes = buf.split_to(expected).freeze();
             let pinned = ChunkCache::is_edge_chunk(cidx, total_size);
-            self.cache.put(self.id, cidx, chunk_bytes.clone(), pinned);
+            self.put_chunk_async(cidx, chunk_bytes.clone(), pinned).await;
             fetched_chunks.push((cidx, chunk_bytes));
             cidx += 1;
         }
@@ -1062,16 +1113,28 @@ fn read_system_proxy() -> Option<String> {
 
 #[cfg(not(windows))]
 fn read_system_proxy() -> Option<String> {
-    std::env::var("HTTP_PROXY")
-        .or_else(|_| std::env::var("http_proxy"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| normalize_proxy_url(s.trim()))
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(normalize_proxy_url(trimmed));
+            }
+        }
+    }
+    None
 }
 
 pub struct SessionManager {
     sessions: RwLock<HashMap<u64, Arc<Session>>>,
     next_id: AtomicU64,
+    next_cache_sid: AtomicU64,
     pub cache: Arc<ChunkCache>,
     pub last_activity: Mutex<Instant>,
 }
@@ -1081,6 +1144,7 @@ impl SessionManager {
         Self {
             sessions: RwLock::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            next_cache_sid: AtomicU64::new(1),
             cache: Arc::new(ChunkCache::new(max_cache_bytes)),
             last_activity: Mutex::new(Instant::now()),
         }
@@ -1096,12 +1160,27 @@ impl SessionManager {
 
     pub fn register(&self, req: RegisterRequest) -> Result<Arc<Session>, String> {
         self.touch();
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let session = Arc::new(Session::new(id, req, Arc::clone(&self.cache))?);
-        self.sessions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, Arc::clone(&session));
+        let preferred_sid = req.preferred_sid;
+        let cache_sid = self.next_cache_sid.fetch_add(1, Ordering::Relaxed);
+        let mut session = Session::new(0, cache_sid, req, Arc::clone(&self.cache))?;
+        let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        let id = match preferred_sid {
+            Some(pref) if pref > 0 && !map.contains_key(&pref) => {
+                self.next_id
+                    .fetch_max(pref.saturating_add(1), Ordering::SeqCst);
+                pref
+            }
+            _ => {
+                let mut cand = self.next_id.fetch_add(1, Ordering::SeqCst);
+                while map.contains_key(&cand) || cand == 0 {
+                    cand = self.next_id.fetch_add(1, Ordering::SeqCst);
+                }
+                cand
+            }
+        };
+        session.id = id;
+        let session = Arc::new(session);
+        map.insert(id, Arc::clone(&session));
         Ok(session)
     }
 
@@ -1148,8 +1227,9 @@ impl SessionManager {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
         if let Some(sess) = removed_sess {
+            sess.mark_unregistered();
             sess.cancel_prefetch();
-            self.cache.remove_session(id);
+            self.cache.remove_session(sess.cache_sid);
             true
         } else {
             false
@@ -1222,8 +1302,9 @@ impl SessionManager {
             });
             if still_stale {
                 if let Some(sess) = map.remove(&id) {
+                    sess.mark_unregistered();
                     sess.cancel_prefetch();
-                    self.cache.remove_session(id);
+                    self.cache.remove_session(sess.cache_sid);
                     reaped += 1;
                 }
             }

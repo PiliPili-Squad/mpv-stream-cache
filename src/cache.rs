@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -61,7 +61,29 @@ impl DiskSpaceChecker for OsDiskSpaceChecker {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+impl DiskSpaceChecker for OsDiskSpaceChecker {
+    fn available_bytes(&self, dir: &Path) -> Option<u64> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc == 0 {
+            let block_size = if stat.f_frsize > 0 {
+                stat.f_frsize as u64
+            } else {
+                stat.f_bsize as u64
+            };
+            Some((stat.f_bavail as u64).saturating_mul(block_size))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(all(not(windows), not(unix)))]
 impl DiskSpaceChecker for OsDiskSpaceChecker {
     fn available_bytes(&self, _dir: &Path) -> Option<u64> {
         None
@@ -201,10 +223,7 @@ impl SlotBacking {
     fn read_slot(&mut self, slot_idx: usize, len: usize) -> std::io::Result<Bytes> {
         #[cfg(test)]
         if self.inject_read_error {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "injected disk read failure",
-            ));
+            return Err(std::io::Error::other("injected disk read failure"));
         }
         let file = self.file.as_mut().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "cache file unavailable")
@@ -233,7 +252,6 @@ impl SlotBacking {
 struct CacheInner {
     entries: HashMap<ChunkKey, SlotMeta>,
     lru: VecDeque<(ChunkKey, u64)>,
-    pinned_keys: HashSet<ChunkKey>,
     total_bytes: usize,
     max_bytes: usize,
     max_slots: usize,
@@ -245,7 +263,6 @@ impl CacheInner {
     fn clear_all_entries(&mut self) {
         self.entries.clear();
         self.lru.clear();
-        self.pinned_keys.clear();
         self.total_bytes = 0;
     }
 
@@ -296,7 +313,6 @@ impl ChunkCache {
             inner: Mutex::new(CacheInner {
                 entries: HashMap::new(),
                 lru: VecDeque::new(),
-                pinned_keys: HashSet::new(),
                 total_bytes: 0,
                 max_bytes,
                 max_slots,
@@ -335,9 +351,6 @@ impl ChunkCache {
             Err(_) => {
                 if let Some(removed) = inner.entries.remove(&key) {
                     inner.total_bytes = inner.total_bytes.saturating_sub(removed.len);
-                    if removed.pinned {
-                        inner.pinned_keys.remove(&key);
-                    }
                     inner.backing.free_slots.push(removed.slot_idx);
                     if inner.entries.is_empty() {
                         inner.backing.truncate_zero();
@@ -374,9 +387,6 @@ impl ChunkCache {
         let mut reuse_slot = None;
         if let Some(old) = inner.entries.remove(&key) {
             inner.total_bytes = inner.total_bytes.saturating_sub(old.len);
-            if old.pinned {
-                inner.pinned_keys.remove(&key);
-            }
             reuse_slot = Some(old.slot_idx);
         }
 
@@ -422,9 +432,7 @@ impl ChunkCache {
         inner.gen_counter += 1;
         let gen = inner.gen_counter;
         inner.total_bytes += new_len;
-        if pinned {
-            inner.pinned_keys.insert(key);
-        } else {
+        if !pinned {
             inner.lru.push_back((key, gen));
         }
         inner.entries.insert(
@@ -436,6 +444,21 @@ impl ChunkCache {
                 gen,
             },
         );
+    }
+
+    /// Offloads blocking disk read from Tokio async worker threads.
+    pub async fn get_async(self: &Arc<Self>, sid: u64, idx: u64) -> Option<Bytes> {
+        let cache = Arc::clone(self);
+        tokio::task::spawn_blocking(move || cache.get(sid, idx))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Offloads blocking disk write from Tokio async worker threads.
+    pub async fn put_async(self: &Arc<Self>, sid: u64, idx: u64, data: Bytes, pinned: bool) {
+        let cache = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || cache.put(sid, idx, data, pinned)).await;
     }
 
     pub fn remove_session(&self, sid: u64) {
@@ -451,11 +474,9 @@ impl ChunkCache {
                 inner.total_bytes = inner.total_bytes.saturating_sub(removed.len);
                 inner.backing.free_slots.push(removed.slot_idx);
             }
-            inner.pinned_keys.remove(&key);
         }
         if inner.entries.is_empty() {
             inner.lru.clear();
-            inner.pinned_keys.clear();
             inner.total_bytes = 0;
             inner.backing.truncate_zero();
         } else {
