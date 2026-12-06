@@ -233,6 +233,8 @@ local last_ready_seek_time = nil
 local seek_dispatched_at = nil
 local last_seek_call_at = nil
 local prewarm_triggered = false
+local prewarm_retries = 0
+local prewarm_retry_after = 0
 local spawned_thumb_url = nil
 local network_stall_retries = 0
 
@@ -365,6 +367,7 @@ end
 local unique = mp.utils.getpid()
 
 options.socket = options.socket .. unique
+local base_socket = options.socket
 options.thumbnail = options.thumbnail .. unique
 
 if options.direct_io then
@@ -546,6 +549,17 @@ local function spawn(time)
     remove_thumbnail_files()
     close_ipc_file()
 
+    spawn_gen = spawn_gen + 1
+    local my_gen = spawn_gen
+    if os_name == "windows" then
+        -- Allocate a unique named pipe per worker generation to avoid ERROR_ACCESS_DENIED (0x80070005)
+        -- when a previous worker is still shutting down during rapid resize/restart.
+        options.socket = base_socket .. "_" .. tostring(my_gen)
+        if options.direct_io then
+            winapi.socket_wc = winapi.MultiByteToWideChar("\\\\.\\pipe\\" .. options.socket)
+        end
+    end
+
     local vid = properties["vid"]
     has_vid = vid or 0
 
@@ -628,8 +642,6 @@ local function spawn(time)
     table.insert(args, "--")
     table.insert(args, path)
 
-    spawn_gen = spawn_gen + 1
-    local my_gen = spawn_gen
     spawned = true
     spawn_waiting = true
     spawned_thumb_url = using_local_cache_proxy and proxy_thumb_url or nil
@@ -649,6 +661,13 @@ local function spawn(time)
                 spawned_thumb_url = nil
                 seek_dispatched_at = nil
                 close_ipc_file()
+            end
+            if is_current and was_waiting and not show_thumbnail and is_network_stream() then
+                if prewarm_retries < 3 then
+                    prewarm_retries = prewarm_retries + 1
+                    prewarm_retry_after = mp.get_time() + 3.0
+                    prewarm_triggered = false
+                end
             end
             if is_current and was_waiting and show_thumbnail and is_network_stream() then
                 file_timer:kill()
@@ -1070,7 +1089,7 @@ file_timer = mp.add_periodic_timer(file_check_period, function()
     if show_thumbnail and spawned and is_network_stream() then
         local now_t = mp.get_time()
         local is_on_demand = properties["user-data/stream-cache/thumb-policy"] == "on_demand"
-        local initial_limit = is_on_demand and 8.0 or 3.0
+        local initial_limit = is_on_demand and 8.0 or 6.0
         local seek_limit = is_on_demand and 8.0 or 2.5
         local stalled_initial = spawn_waiting and spawn_started_at and (now_t - spawn_started_at) > initial_limit
         local stalled_seek = (not spawn_waiting) and (last_ready_seek_time == nil)
@@ -1102,7 +1121,15 @@ local function try_network_prewarm()
     if not options.network_prewarm or disabled or spawned or prewarm_triggered then
         return
     end
+    if mp.get_time() < prewarm_retry_after then
+        return
+    end
     if not is_network_stream() then
+        return
+    end
+    -- Wait until video-out-params is ready (and calc_dimensions has run) so we don't spawn
+    -- a throwaway worker with stale aspect ratio that watch_changes() immediately kills.
+    if not properties["video-out-params"] or dirty then
         return
     end
     local proxy_thumb_url = properties["user-data/stream-cache/thumb-url"]
@@ -1194,7 +1221,7 @@ local function on_dwell_timeout()
     if spawned and is_network_stream() then
         local now_t = mp.get_time()
         local is_on_demand = properties["user-data/stream-cache/thumb-policy"] == "on_demand"
-        local initial_limit = is_on_demand and 8.0 or 3.0
+        local initial_limit = is_on_demand and 8.0 or 6.0
         local seek_limit = is_on_demand and 8.0 or 2.5
         local stalled_initial = spawn_waiting and spawn_started_at and (now_t - spawn_started_at) > initial_limit
         local stalled_seek = (not spawn_waiting) and (last_ready_seek_time == nil)
@@ -1334,7 +1361,7 @@ local function thumb(time, r_x, r_y, script)
             and spawned_thumb_url ~= current_proxy_url
         local now_t = mp.get_time()
         local is_on_demand = properties["user-data/stream-cache/thumb-policy"] == "on_demand"
-        local initial_limit = is_on_demand and 8.0 or 3.0
+        local initial_limit = is_on_demand and 8.0 or 6.0
         local seek_limit = is_on_demand and 8.0 or 2.5
         local stalled_initial = spawn_waiting and spawn_started_at and (now_t - spawn_started_at) > initial_limit
         local stalled_seek = (not spawn_waiting) and (last_ready_seek_time == nil)
@@ -1478,6 +1505,8 @@ local function file_load()
     clear_status_overlay()
     clear_frame_cache()
     prewarm_triggered = false
+    prewarm_retries = 0
+    prewarm_retry_after = 0
     spawned = false
     spawn_waiting = false
     spawned_thumb_url = nil
@@ -1541,6 +1570,8 @@ mp.observe_property("user-data/stream-cache/thumb-url", "native", function(name,
     if value ~= prev and value and value ~= "" then
         network_stall_retries = 0
         prewarm_triggered = false
+        prewarm_retries = 0
+        prewarm_retry_after = 0
         if spawned and spawned_thumb_url ~= value then
             mp.msg.info("thumbfast: proxy thumb-url changed, restarting worker")
             run("quit")
