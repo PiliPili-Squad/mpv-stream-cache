@@ -5,7 +5,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_RANGE, CONTENT
 use reqwest::{Client, Proxy, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
@@ -62,6 +62,7 @@ pub struct Session {
     pub prefetch_target_tail_mb: AtomicU64,
     pub prefetch_running: AtomicBool,
     pub last_activity: Mutex<Instant>,
+    upstream_expired_status: AtomicU16,
 }
 
 impl Session {
@@ -136,6 +137,7 @@ impl Session {
             prefetch_target_tail_mb: AtomicU64::new(0),
             prefetch_running: AtomicBool::new(false),
             last_activity: Mutex::new(Instant::now()),
+            upstream_expired_status: AtomicU16::new(0),
         })
     }
 
@@ -168,6 +170,23 @@ impl Session {
 
     pub fn is_unregistered(&self) -> bool {
         self.unregistered.load(Ordering::Acquire)
+    }
+
+    pub fn upstream_expired_status(&self) -> Option<u16> {
+        let code = self.upstream_expired_status.load(Ordering::Acquire);
+        if code > 0 { Some(code) } else { None }
+    }
+
+    fn record_upstream_status(&self, status: StatusCode) {
+        if status.is_success() || status == StatusCode::PARTIAL_CONTENT {
+            self.upstream_expired_status.store(0, Ordering::Release);
+        } else if matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE
+        ) {
+            self.upstream_expired_status
+                .store(status.as_u16(), Ordering::Release);
+        }
     }
 
     async fn put_chunk_async(&self, chunk_idx: u64, data: Bytes, pinned: bool) {
@@ -539,12 +558,14 @@ impl Session {
             {
                 self.set_resolved_url(retry_resp.url().to_string());
             }
+            self.record_upstream_status(retry_resp.status());
             return Ok(retry_resp);
         }
 
         if resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT {
             self.set_resolved_url(resp.url().to_string());
         }
+        self.record_upstream_status(resp.status());
         Ok(resp)
     }
 

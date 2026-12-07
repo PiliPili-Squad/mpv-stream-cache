@@ -12,13 +12,13 @@ Bring smooth, zero-extra-traffic `thumbfast` timeline thumbnails to mpv network 
 - **Enhanced `thumbfast` for Network Streams (Drop-In Replacement)**:
   - **Zero-Traffic Shared-Cache Thumbnails**: Main playback and `thumbfast` share a local `127.0.0.1` disk-slot cache (`delete-on-close`, zero leftover files on exit). Default `cache_only` mode serves thumbnails exclusively from cached ranges with zero extra upstream requests; hot-switch to `on_demand` anytime for dwell-triggered keyframe fetching on uncached ranges.
   - **Silent Prewarm + Sub-5ms BGRA Frame Cache**: Silently prewarms the thumbnail worker once 1.5s is buffered to eliminate cold-start delay, and caches decoded BGRA frames per timestamp slot for `<5ms` zero-decode scrubbing on revisit.
-  - **Fast Keyframe Seek, Debounce & Anti-Black-Box Recovery**: Supports `network_fast_seek_only` to skip secondary exact seeks, mouse-hover debouncing, and automatic stall recovery.
+  - **Fast Keyframe Seek, Adaptive Weak-Network Fallback & Anti-Black-Box Recovery**: Supports `network_fast_seek_only` to skip secondary exact seeks, automatic per-session keyframe fast-seek fallback on slow network responses, mouse-hover debouncing, and automatic stall recovery.
 - **Two-Stage Next-Episode Prefetching (with Per-Domain Allow/Deny Lists)**: Read-only next-playlist detection (never mutates mpv's playlist, keeping `embyToLocalPlayer` / `etlp` progress sync and 50% 302 redirect replacement intact). Prefetches head + tail index after 8s, then expands up to `max_cache_mb / 2` once the current episode's demuxer cache becomes idle; uses a priority-5 `on_load` fast path before `ytdl_hook` for millisecond episode switches.
-- **Disconnect & Daemon Self-Healing**: Periodic async heartbeats + premature-EOF fast probing automatically restart the daemon and reload the current playlist item in-place (preserving playback position and multi-episode playlists) while recovering thumbnails cleanly.
+- **Self-Healing, Expired-Link OSD Alerts & Zero-Subprocess Control Path**: Periodic heartbeats + premature-EOF fast probing restart the daemon and reload in-place cleanly; detects expired upstream links (`401`/`403`/`410`) with throttled OSD alerts; uses native LuaJIT loopback TCP sockets on `127.0.0.1` (transparently falling back to `curl` on non-LuaJIT builds).
 
 ## Requirements
-- **mpv**: LuaJIT-enabled build is recommended on Windows for `thumbfast`'s `direct_io=yes`.
-- **`curl` (Required)**: Pre-installed on Windows 10/11 and macOS; install `curl` manually on minimal Linux distros.
+- **mpv**: LuaJIT-enabled build is recommended for `stream-cache-proxy`'s zero-subprocess loopback socket fast path and Windows `thumbfast` `direct_io=yes`.
+- **`curl` (Fallback for non-LuaJIT builds)**: Pre-installed on Windows 10/11 and macOS; LuaJIT builds talk to `127.0.0.1` directly via native sockets.
 - **`thumbfast`-compatible OSC (Recommended)**: e.g., `uosc` or `modernz` (without one, next-episode prefetching still works, but no timeline thumbnail UI is displayed).
 
 ## Installation (Windows / macOS / Linux)
@@ -61,6 +61,7 @@ CTRL+SHIFT+t  script-message-to stream_cache_proxy toggle-thumb-policy
 | `network` | `yes` | Enable thumbnails on network streams (zero-traffic via `stream-cache-proxy`) |
 | `network_cached_only` | `yes` | Restrict thumbnails to cached ranges in `cache_only` mode |
 | `network_fast_seek_only` | `no` | Set `yes` to skip secondary `exact` seeks and decode keyframes only (faster scrubbing) |
+| `network_adaptive_fast_seek` | `no` | When `network_fast_seek_only=no`, auto-fallback to keyframe fast seek for the current session after slow seeks or stalls (resets on next file) |
 | `network_seek_debounce_ms` | `120` | Hover debounce interval on network streams (ms) |
 | `network_prewarm` / `network_prewarm_min_cache_secs` | `yes` / `1.5` | Silently prewarm worker once buffered duration reaches threshold |
 | `network_uncached_dwell_ms` | `600` | Dwell duration (ms) on uncached ranges before triggering `on_demand` fetch |

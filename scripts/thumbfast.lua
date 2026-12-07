@@ -40,6 +40,9 @@ local options = {
     -- Skip second exact seek on network streams (keyframe-only)
     network_fast_seek_only = true,
 
+    -- Auto-fallback to keyframe-only fast seek for current session after slow network seeks or stalls
+    network_adaptive_fast_seek = false,
+
     -- Seek debounce interval in milliseconds for network streams
     network_seek_debounce_ms = 120,
 
@@ -237,6 +240,8 @@ local prewarm_retries = 0
 local prewarm_retry_after = 0
 local spawned_thumb_url = nil
 local network_stall_retries = 0
+local slow_seek_streak = 0
+local adaptive_fast_seek = false
 
 local status_overlay = mp.create_osd_overlay and mp.create_osd_overlay("ass-events") or nil
 local status_overlay_visible = false
@@ -980,8 +985,9 @@ end
 
 local function seek(fast)
     if last_seek_time then
+        local use_fast_network = is_network_stream() and (options.network_fast_seek_only or adaptive_fast_seek)
         local force_fast = fast
-            or (is_network_stream() and options.network_fast_seek_only)
+            or use_fast_network
             or is_uncached_on_demand_seek(last_seek_time)
         os.remove(options.thumbnail)
         dispatched_seek_time = last_seek_time
@@ -1005,7 +1011,8 @@ seek_timer = mp.add_periodic_timer(seek_period, function()
     else
         if seek_period_counter == 2 then
             seek_timer:kill()
-            local skip_exact = (is_network_stream() and options.network_fast_seek_only)
+            local use_fast_network = is_network_stream() and (options.network_fast_seek_only or adaptive_fast_seek)
+            local skip_exact = use_fast_network
                 or is_uncached_on_demand_seek(last_seek_time)
             if allow_fast_seek and not skip_exact then
                 seek()
@@ -1060,6 +1067,21 @@ local function check_new_thumb()
         local fresh_for_cache = (not is_network_stream())
             or (last_seek_call_at ~= nil and (mp.get_time() - last_seek_call_at) >= 0.03)
         if fresh_for_cache then
+            if is_network_stream() and options.network_adaptive_fast_seek and not options.network_fast_seek_only and not adaptive_fast_seek and seek_dispatched_at ~= nil then
+                local elapsed = mp.get_time() - seek_dispatched_at
+                if elapsed > 1.2 then
+                    slow_seek_streak = slow_seek_streak + 1
+                    if slow_seek_streak >= 2 then
+                        adaptive_fast_seek = true
+                        mp.msg.info(string.format(
+                            "thumbfast: slow network seeks detected (%.2fs), enabling session fast-seek fallback",
+                            elapsed
+                        ))
+                    end
+                else
+                    slow_seek_streak = 0
+                end
+            end
             last_ready_seek_time = dispatched_seek_time
             seek_dispatched_at = nil
         end
@@ -1103,6 +1125,10 @@ file_timer = mp.add_periodic_timer(file_check_period, function()
             seek_dispatched_at = nil
             if network_stall_retries < 1 and last_seek_time ~= nil then
                 network_stall_retries = network_stall_retries + 1
+                if options.network_adaptive_fast_seek and not options.network_fast_seek_only and not adaptive_fast_seek then
+                    adaptive_fast_seek = true
+                    mp.msg.info("thumbfast: enabling session fast-seek fallback after network stall")
+                end
                 mp.msg.warn("thumbfast: network subprocess stalled without output, restarting")
                 spawn(last_seek_time)
             else
@@ -1511,6 +1537,8 @@ local function file_load()
     spawn_waiting = false
     spawned_thumb_url = nil
     network_stall_retries = 0
+    slow_seek_streak = 0
+    adaptive_fast_seek = false
     real_w, real_h = nil, nil
     last_real_w, last_real_h = nil, nil
     last_seek_time = nil

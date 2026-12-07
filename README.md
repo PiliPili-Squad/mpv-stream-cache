@@ -12,13 +12,13 @@
 - **增强版 `thumbfast` 网络流缩略图（覆盖原版即生效）**：
   - **零额外流量共享缓存出图**：主播放器与 `thumbfast` 共享本地 `127.0.0.1` 磁盘槽位缓存（`delete-on-close`，退出自动清理），默认 `cache_only` 模式仅从已缓存分块出图，绝不向 302 网盘发额外请求触发 429；也支持快捷键热切换为 `on_demand`（悬停未缓存区驻留后按需拉取关键帧）。
   - **静默预热 + 秒级 BGRA 帧缓存**：起播缓冲满 1.5s 后后台静默预热缩略图子进程，消除首次悬停冷启动延迟；已预览进度写入临时 BGRA 帧缓存，回扫 `<5ms` 零解码秒出。
-  - **网络流快 seek、防抖与防黑框自愈**：支持 `network_fast_seek_only` 跳过二次精确 seek、鼠标悬停防抖与超时自动重启兜底，避免网络流缩略图卡死在黑框。
+  - **网络流快 seek、防抖、弱网自适应降级与防黑框自愈**：支持 `network_fast_seek_only` 跳过二次精确 seek、弱网慢响应时当前会话自动降级关键帧快 seek、鼠标悬停防抖与超时自动重启兜底，避免网络流缩略图卡死在黑框。
 - **两阶段下一集后台预缓存（按域名黑白名单可控）**：只读探测播放列表下一集（绝不改写 mpv `playlist`，完整兼容 `embyToLocalPlayer` / `etlp` 进度回传与 50% 302 替换），起播 8 秒先预取片头与片尾索引，缓冲空闲后自动按 `max_cache_mb / 2` 扩展预取；切集走优先级 5 快路径跳过 `ytdl_hook` 毫秒级秒切。
-- **断流 / 守护进程异常自愈**：周期异步心跳 + 提前 EOF 秒级探活，守护进程意外退出后自动重启并原位无损重连当前集（保留播放进度与多集播放列表），同步恢复缩略图。
+- **断流自愈、直链过期提示与零子进程控制面**：周期心跳 + 提前 EOF 秒级探活，守护进程异常退出自动重启并原位无损重连；支持识别上游 `401`/`403`/`410` 直链过期并弹出节流 OSD 提示；LuaJIT 环境下优先直连本机 `127.0.0.1` Socket（零 `curl` 子进程开销），非 LuaJIT 自动回退 `curl`。
 
 ## 运行环境要求
-- **mpv**：Windows 推荐使用 LuaJIT 构建以启用 `thumbfast.lua` 的 `direct_io=yes`。
-- **`curl`（必需）**：Windows 10/11 与 macOS 系统默认自带；部分精简 Linux 发行版需自行安装 `curl`。
+- **mpv**：推荐使用 LuaJIT 构建以启用 `stream-cache-proxy` 本地 Socket 零子进程快路径及 Windows `thumbfast` 的 `direct_io=yes`。
+- **`curl`（非 LuaJIT 回退需要）**：Windows 10/11 与 macOS 默认自带；LuaJIT 环境优先直连本机 Socket，无需频繁拉起 `curl`。
 - **支持 `thumbfast` 协议的 OSC 皮肤（推荐）**：如 `uosc`、`modernz` 等（未装此类 OSC 时仍可享受切集预缓存，但无进度条缩略图 UI）。
 
 ## 安装方法（Windows / macOS / Linux）
@@ -61,6 +61,7 @@ CTRL+SHIFT+t  script-message-to stream_cache_proxy toggle-thumb-policy
 | `network` | `yes` | 启用网络流缩略图（配合 `stream-cache-proxy` 实现零流量秒出） |
 | `network_cached_only` | `yes` | `cache_only` 策略下仅在主进程已缓存进度区间内出图 |
 | `network_fast_seek_only` | `no` | 设为 `yes` 跳过二次 `exact` 精确 seek，仅解码关键帧（显著提速） |
+| `network_adaptive_fast_seek` | `no` | `network_fast_seek_only=no` 时，遇连续慢 seek 或卡死重启是否为当前会话自动降级关键帧快 seek（切集复位） |
 | `network_seek_debounce_ms` | `120` | 网络流鼠标悬停防抖间隔（毫秒） |
 | `network_prewarm` / `network_prewarm_min_cache_secs` | `yes` / `1.5` | 起播缓冲满指定秒数后静默预热缩略图子进程，消除冷启动延迟 |
 | `network_uncached_dwell_ms` | `600` | `on_demand` 模式下鼠标在未缓存区驻留超过该时长（毫秒）才发起按需拉取 |

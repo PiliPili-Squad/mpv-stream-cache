@@ -53,6 +53,7 @@ local recover_reload_handoff = nil
 local pending_recover_resume = nil
 local last_recover_reload_at = {}
 local last_eof_probe_at = 0
+local last_expired_osd_at = -math.huge
 local unregister_session
 local clear_prefetched_session
 local schedule_prefetch_next
@@ -84,6 +85,358 @@ end
 
 local curl_tmp_seq = 0
 
+-- LuaJIT FFI local loopback (127.0.0.1) HTTP/1.1 fast path to avoid spawning curl subprocesses.
+-- Transparently falls back to curl if LuaJIT FFI is unavailable or initialization fails.
+local local_http_fast
+do
+    local ok_ffi, ffi = pcall(require, "ffi")
+    local ok_jit, jit_mod = pcall(require, "jit")
+    if ok_ffi and ffi and ok_jit and jit_mod then
+        local os_name = jit_mod.os
+        local init_ok = pcall(function()
+            local sock_lib
+            local SOL_SOCKET, SO_SNDTIMEO, SO_RCVTIMEO
+            local is_win_sock = (os_name == "Windows")
+            local is_osx_sock = (os_name == "OSX")
+            local is_linux_sock = (os_name == "Linux")
+            if not (is_win_sock or is_osx_sock or is_linux_sock) then
+                return
+            end
+
+            if is_win_sock then
+                ffi.cdef[[
+                    typedef uintptr_t sc_socket_t;
+                    typedef struct {
+                        uint16_t sin_family;
+                        uint8_t  sin_port[2];
+                        uint8_t  sin_addr[4];
+                        uint8_t  sin_zero[8];
+                    } sc_sockaddr_in;
+                    typedef struct {
+                        long tv_sec;
+                        long tv_usec;
+                    } sc_win_timeval;
+                    typedef struct {
+                        uint32_t    fd_count;
+                        sc_socket_t fd_array[64];
+                    } sc_win_fd_set;
+                    int __stdcall WSAStartup(uint16_t wVersionRequested, void *lpWSAData);
+                    int __stdcall WSAGetLastError(void);
+                    sc_socket_t __stdcall socket(int af, int type, int protocol);
+                    int __stdcall ioctlsocket(sc_socket_t s, long cmd, uint32_t *argp);
+                    int __stdcall connect(sc_socket_t s, const void *name, int namelen);
+                    int __stdcall select(int nfds, sc_win_fd_set *readfds, sc_win_fd_set *writefds, sc_win_fd_set *exceptfds, const sc_win_timeval *timeout);
+                    int __stdcall getsockopt(sc_socket_t s, int level, int optname, void *optval, int *optlen);
+                    int __stdcall setsockopt(sc_socket_t s, int level, int optname, const void *optval, int optlen);
+                    int __stdcall send(sc_socket_t s, const char *buf, int len, int flags);
+                    int __stdcall recv(sc_socket_t s, char *buf, int len, int flags);
+                    int __stdcall closesocket(sc_socket_t s);
+                ]]
+                sock_lib = ffi.load("ws2_32")
+                local wsa_buf = ffi.new("uint8_t[512]")
+                if sock_lib.WSAStartup(0x0202, wsa_buf) ~= 0 then
+                    return
+                end
+                SOL_SOCKET, SO_SNDTIMEO, SO_RCVTIMEO = 0xFFFF, 0x1005, 0x1006
+            elseif is_osx_sock then
+                ffi.cdef[[
+                    typedef int sc_socket_t;
+                    typedef struct {
+                        uint8_t sin_len;
+                        uint8_t sin_family;
+                        uint8_t sin_port[2];
+                        uint8_t sin_addr[4];
+                        uint8_t sin_zero[8];
+                    } sc_sockaddr_in;
+                    typedef struct {
+                        int64_t tv_sec;
+                        int32_t tv_usec;
+                        int32_t _pad;
+                    } sc_timeval;
+                    typedef struct {
+                        int   fd;
+                        short events;
+                        short revents;
+                    } sc_pollfd;
+                    int socket(int domain, int type, int protocol);
+                    int fcntl(int fd, int cmd, ...);
+                    int connect(int sockfd, const void *addr, uint32_t addrlen);
+                    int poll(sc_pollfd *fds, unsigned long nfds, int timeout);
+                    int getsockopt(int sockfd, int level, int optname, void *optval, uint32_t *optlen);
+                    int setsockopt(int sockfd, int level, int optname, const void *optval, uint32_t optlen);
+                    long send(int sockfd, const void *buf, size_t len, int flags);
+                    long recv(int sockfd, void *buf, size_t len, int flags);
+                    int close(int fd);
+                ]]
+                sock_lib = ffi.C
+                SOL_SOCKET, SO_SNDTIMEO, SO_RCVTIMEO = 0xFFFF, 0x1005, 0x1006
+            else
+                ffi.cdef[[
+                    typedef int sc_socket_t;
+                    typedef struct {
+                        uint16_t sin_family;
+                        uint8_t  sin_port[2];
+                        uint8_t  sin_addr[4];
+                        uint8_t  sin_zero[8];
+                    } sc_sockaddr_in;
+                    typedef struct {
+                        long tv_sec;
+                        long tv_usec;
+                    } sc_timeval;
+                    typedef struct {
+                        int   fd;
+                        short events;
+                        short revents;
+                    } sc_pollfd;
+                    int socket(int domain, int type, int protocol);
+                    int fcntl(int fd, int cmd, ...);
+                    int connect(int sockfd, const void *addr, uint32_t addrlen);
+                    int poll(sc_pollfd *fds, unsigned long nfds, int timeout);
+                    int getsockopt(int sockfd, int level, int optname, void *optval, uint32_t *optlen);
+                    int setsockopt(int sockfd, int level, int optname, const void *optval, uint32_t optlen);
+                    long send(int sockfd, const void *buf, size_t len, int flags);
+                    long recv(int sockfd, void *buf, size_t len, int flags);
+                    int close(int fd);
+                ]]
+                sock_lib = ffi.C
+                SOL_SOCKET, SO_SNDTIMEO, SO_RCVTIMEO = 1, 21, 20
+            end
+
+            local INVALID_SOCK = is_win_sock and ffi.cast("sc_socket_t", -1) or -1
+            local SO_ERROR = is_linux_sock and 4 or 0x1007
+            local FIONBIO = -2147195266 -- 0x8004667E as signed 32-bit long
+            local O_NONBLOCK = is_osx_sock and 0x0004 or 0x0800
+            local function close_sock(s)
+                if is_win_sock then sock_lib.closesocket(s) else sock_lib.close(s) end
+            end
+
+            local function connect_with_timeout(s, addr, addr_len, t_ms)
+                if is_win_sock then
+                    local mode = ffi.new("uint32_t[1]", 1)
+                    if sock_lib.ioctlsocket(s, FIONBIO, mode) ~= 0 then
+                        return false
+                    end
+                    local rc = sock_lib.connect(s, addr, addr_len)
+                    if rc ~= 0 then
+                        local werr = sock_lib.WSAGetLastError()
+                        if werr ~= 10035 then -- WSAEWOULDBLOCK
+                            return false
+                        end
+                        local wfds = ffi.new("sc_win_fd_set")
+                        local efds = ffi.new("sc_win_fd_set")
+                        wfds.fd_count = 1
+                        wfds.fd_array[0] = s
+                        efds.fd_count = 1
+                        efds.fd_array[0] = s
+                        local tv = ffi.new("sc_win_timeval")
+                        tv.tv_sec = math.floor(t_ms / 1000)
+                        tv.tv_usec = (t_ms % 1000) * 1000
+                        local sres = sock_lib.select(0, nil, wfds, efds, tv)
+                        if sres <= 0 or efds.fd_count > 0 or wfds.fd_count == 0 then
+                            return false
+                        end
+                        local so_err = ffi.new("int[1]", 0)
+                        local so_len = ffi.new("int[1]", 4)
+                        if sock_lib.getsockopt(s, SOL_SOCKET, SO_ERROR, so_err, so_len) ~= 0 or so_err[0] ~= 0 then
+                            return false
+                        end
+                    end
+                    mode[0] = 0
+                    sock_lib.ioctlsocket(s, FIONBIO, mode)
+                    return true
+                else
+                    local flags = sock_lib.fcntl(s, 3) -- F_GETFL
+                    if flags < 0 then return false end
+                    if sock_lib.fcntl(s, 4, ffi.cast("int", bit.bor(flags, O_NONBLOCK))) ~= 0 then -- F_SETFL
+                        return false
+                    end
+                    local rc = sock_lib.connect(s, addr, addr_len)
+                    if rc ~= 0 then
+                        local err = ffi.errno()
+                        local EINPROGRESS = is_osx_sock and 36 or 115
+                        if err ~= EINPROGRESS then
+                            return false
+                        end
+                        local pfd = ffi.new("sc_pollfd[1]")
+                        pfd[0].fd = s
+                        pfd[0].events = 4 -- POLLOUT
+                        pfd[0].revents = 0
+                        local pres = sock_lib.poll(pfd, 1, t_ms)
+                        if pres <= 0 or bit.band(pfd[0].revents, 4) == 0 then
+                            return false
+                        end
+                        local so_err = ffi.new("int[1]", 0)
+                        local so_len = ffi.new("uint32_t[1]", 4)
+                        if sock_lib.getsockopt(s, SOL_SOCKET, SO_ERROR, so_err, so_len) ~= 0 or so_err[0] ~= 0 then
+                            return false
+                        end
+                    end
+                    sock_lib.fcntl(s, 4, ffi.cast("int", flags))
+                    return true
+                end
+            end
+
+            local function decode_chunked(raw)
+                local out = {}
+                local pos = 1
+                local len = #raw
+                while pos <= len do
+                    local crlf = raw:find("\r\n", pos, true)
+                    if not crlf then break end
+                    local hex = raw:sub(pos, crlf - 1):match("^%s*([0-9a-fA-F]+)")
+                    local sz = hex and tonumber(hex, 16)
+                    if not sz or sz == 0 then break end
+                    local data_start = crlf + 2
+                    local data_end = data_start + sz - 1
+                    if data_end > len then break end
+                    out[#out + 1] = raw:sub(data_start, data_end)
+                    pos = data_end + 3
+                end
+                return table.concat(out)
+            end
+
+            local_http_fast = function(method, path, body_data, extra_headers, timeout_ms, include_headers, append_code_fmt)
+                local s = sock_lib.socket(2, 1, 6) -- AF_INET, SOCK_STREAM, IPPROTO_TCP
+                if s == INVALID_SOCK or (not is_win_sock and s < 0) then
+                    return nil
+                end
+
+                local t_ms = math.max(50, math.min(math.floor(timeout_ms or 350), 600))
+                if is_win_sock then
+                    local tv = ffi.new("uint32_t[1]", t_ms)
+                    sock_lib.setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, tv, 4)
+                    sock_lib.setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, tv, 4)
+                else
+                    local tv = ffi.new("sc_timeval")
+                    tv.tv_sec = math.floor(t_ms / 1000)
+                    tv.tv_usec = (t_ms % 1000) * 1000
+                    sock_lib.setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, tv, ffi.sizeof(tv))
+                    sock_lib.setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, tv, ffi.sizeof(tv))
+                end
+
+                local addr = ffi.new("sc_sockaddr_in")
+                if is_osx_sock then addr.sin_len = 16 end
+                addr.sin_family = 2 -- AF_INET
+                local port_num = tonumber(opts.port) or 17832
+                addr.sin_port[0] = math.floor(port_num / 256) % 256
+                addr.sin_port[1] = port_num % 256
+                addr.sin_addr[0] = 127
+                addr.sin_addr[1] = 0
+                addr.sin_addr[2] = 0
+                addr.sin_addr[3] = 1
+
+                if not connect_with_timeout(s, addr, ffi.sizeof(addr), t_ms) then
+                    close_sock(s)
+                    return { status = 7, stdout = "", stderr = "connect failed" }
+                end
+
+                local body = body_data or ""
+                local lines = {
+                    string.format("%s %s HTTP/1.1", method or "GET", path),
+                    string.format("Host: 127.0.0.1:%d", port_num),
+                    "Connection: close",
+                }
+                for _, h in ipairs(extra_headers or {}) do
+                    lines[#lines + 1] = h
+                end
+                if body_data ~= nil then
+                    lines[#lines + 1] = string.format("Content-Length: %d", #body)
+                end
+                local req_str = table.concat(lines, "\r\n") .. "\r\n\r\n" .. body
+
+                local sent = 0
+                local total = #req_str
+                local req_ptr = ffi.cast("const char*", req_str)
+                while sent < total do
+                    local n = tonumber(sock_lib.send(s, req_ptr + sent, total - sent, 0))
+                    if not n or n <= 0 then
+                        close_sock(s)
+                        return { status = 55, stdout = "", stderr = "send failed" }
+                    end
+                    sent = sent + n
+                end
+
+                local chunks = {}
+                local buf = ffi.new("char[8192]")
+                while true do
+                    local n = tonumber(sock_lib.recv(s, buf, 8192, 0))
+                    if not n or n <= 0 then break end
+                    chunks[#chunks + 1] = ffi.string(buf, n)
+                end
+                close_sock(s)
+
+                local raw = table.concat(chunks)
+                local hdr_end = raw:find("\r\n\r\n", 1, true)
+                if not hdr_end then
+                    return { status = 52, stdout = "", stderr = "empty reply" }
+                end
+                local hdr_block = raw:sub(1, hdr_end - 1)
+                local resp_body = raw:sub(hdr_end + 4)
+                local http_code = hdr_block:match("^HTTP/%d%.%d%s+(%d%d%d)") or "000"
+                if hdr_block:lower():find("transfer-encoding:%s*chunked") then
+                    resp_body = decode_chunked(resp_body)
+                end
+
+                local out = include_headers and (hdr_block .. "\r\n\r\n" .. resp_body) or resp_body
+                if append_code_fmt then
+                    local suffix = append_code_fmt:gsub("%%{http_code}", http_code)
+                    out = out .. suffix
+                end
+                return { status = 0, stdout = out, stderr = "" }
+            end
+        end)
+        if not init_ok then
+            local_http_fast = nil
+        end
+    end
+end
+
+local function try_local_http_from_curl_args(args, body_data)
+    if not local_http_fast then return nil end
+    local method = (body_data ~= nil) and "POST" or "GET"
+    local timeout_ms = 350
+    local extra_headers = {}
+    local include_headers = false
+    local append_code_fmt = nil
+    local target_url = nil
+
+    local i = 1
+    while i <= #args do
+        local a = args[i]
+        if a == "--max-time" and args[i + 1] then
+            local sec = tonumber(args[i + 1])
+            if sec then timeout_ms = math.floor(sec * 1000) end
+            i = i + 2
+        elseif a == "-X" and args[i + 1] then
+            method = args[i + 1]
+            i = i + 2
+        elseif a == "-H" and args[i + 1] then
+            extra_headers[#extra_headers + 1] = args[i + 1]
+            i = i + 2
+        elseif a == "-i" then
+            include_headers = true
+            i = i + 1
+        elseif a == "-w" and args[i + 1] then
+            append_code_fmt = args[i + 1]
+            i = i + 2
+        elseif type(a) == "string" and a:sub(1, #base_url) == base_url then
+            target_url = a
+            i = i + 1
+        else
+            return nil -- Unknown curl flag: let curl handle it
+        end
+    end
+
+    if not target_url then return nil end
+    local path = target_url:sub(#base_url + 1)
+    if path == "" then path = "/" end
+    local ok, res = pcall(local_http_fast, method, path, body_data, extra_headers, timeout_ms, include_headers, append_code_fmt)
+    if not ok then
+        return nil
+    end
+    return res
+end
+
 local function get_temp_dir()
     if package.config:sub(1, 1) == "\\" then
         return os.getenv("TEMP") or os.getenv("TMP") or "."
@@ -112,6 +465,10 @@ local function write_curl_body_file(body)
 end
 
 local function run_curl(args, body_data)
+    local fast_res = try_local_http_from_curl_args(args, body_data)
+    if fast_res ~= nil then
+        return fast_res
+    end
     local cmd = { curl_bin, "--noproxy", "*", "-sS" }
     local tmp_path = nil
     if body_data ~= nil then
@@ -141,6 +498,15 @@ local function run_curl(args, body_data)
 end
 
 local function run_curl_async(args, body_data, opts_extra, callback)
+    local fast_res = try_local_http_from_curl_args(args, body_data)
+    if fast_res ~= nil then
+        if callback then
+            mp.add_timeout(0, function()
+                callback(true, fast_res)
+            end)
+        end
+        return
+    end
     local cmd = { curl_bin, "--noproxy", "*", "-sS" }
     local tmp_path = nil
     if body_data ~= nil then
@@ -504,18 +870,13 @@ local function send_heartbeat()
     end
     local sid = entry.sid
     heartbeat_in_flight = true
-    mp.command_native_async({
-        name = "subprocess",
-        args = {
-            curl_bin, "--noproxy", "*", "-sS", "--max-time", "2",
-            "-w", "%{http_code}",
-            "-X", "POST",
-            base_url .. "/api/session/" .. tostring(sid) .. "/heartbeat",
-        },
-        playback_only = false,
-        capture_stdout = true,
-        capture_stderr = true,
-    }, function(success, res)
+    run_curl_async({
+        "--max-time", "2",
+        "-i",
+        "-w", "\n%{http_code}",
+        "-X", "POST",
+        base_url .. "/api/session/" .. tostring(sid) .. "/heartbeat",
+    }, nil, { capture_stdout = true, capture_stderr = true }, function(success, res)
         heartbeat_in_flight = false
         if active_url ~= expected_url or sessions_by_url[expected_url] ~= entry or entry.sid ~= sid then
             return
@@ -524,6 +885,21 @@ local function send_heartbeat()
         if success and res and res.status == 0 and (http_code == "204" or http_code == "200") then
             recover_fail_count = 0
             recover_backoff_until = 0
+            local expired_code = extract_header(res.stdout, "X-Upstream-Expired")
+            if expired_code and expired_code ~= "" then
+                local now = mp.get_time()
+                if (now - last_expired_osd_at) >= 60 then
+                    last_expired_osd_at = now
+                    msg.warn(string.format(
+                        "stream-cache upstream link expired (sid=%s, http=%s)",
+                        tostring(sid), tostring(expired_code)
+                    ))
+                    mp.osd_message(
+                        string.format("上游直链可能已过期 (HTTP %s)，请重新从媒体服务器打开", expired_code),
+                        5
+                    )
+                end
+            end
             return
         end
         if http_code == "404" then
@@ -545,19 +921,13 @@ local function send_heartbeat()
     if prefetched_session and prefetched_session.sid then
         local pf_entry = prefetched_session
         local pf_sid = pf_entry.sid
-        mp.command_native_async({
-            name = "subprocess",
-            args = {
-                curl_bin, "--noproxy", "*", "-sS", "--max-time", "2",
-                "-i",
-                "-w", "\n%{http_code}",
-                "-X", "POST",
-                base_url .. "/api/session/" .. tostring(pf_sid) .. "/heartbeat",
-            },
-            playback_only = false,
-            capture_stdout = true,
-            capture_stderr = true,
-        }, function(success, res)
+        run_curl_async({
+            "--max-time", "2",
+            "-i",
+            "-w", "\n%{http_code}",
+            "-X", "POST",
+            base_url .. "/api/session/" .. tostring(pf_sid) .. "/heartbeat",
+        }, nil, { capture_stdout = true, capture_stderr = true }, function(success, res)
             if prefetched_session ~= pf_entry or pf_entry.sid ~= pf_sid then
                 return
             end
@@ -602,14 +972,10 @@ unregister_session = function(sid, sync)
         return
     end
     pending_unregister_sids[sid] = true
-    mp.command_native_async({
-        name = "subprocess",
-        args = {
-            curl_bin, "--noproxy", "*", "-sS", "--max-time", "1",
-            "-X", "DELETE", base_url .. "/api/unregister/" .. tostring(sid),
-        },
-        playback_only = false,
-    }, function()
+    run_curl_async({
+        "--max-time", "1",
+        "-X", "DELETE", base_url .. "/api/unregister/" .. tostring(sid),
+    }, nil, nil, function()
         pending_unregister_sids[sid] = nil
     end)
 end
@@ -623,6 +989,7 @@ local function release_url_session(url, sync)
     end
     if active_url == url then
         active_url = nil
+        last_expired_osd_at = -math.huge
         stop_heartbeat()
         mp.set_property("user-data/stream-cache/thumb-url", "")
         mp.set_property("user-data/stream-cache/sid", "")
@@ -1347,10 +1714,7 @@ local function format_policy_label(policy)
 end
 
 local function show_stats()
-    mp.command_native_async({
-        name = "subprocess",
-        args = { curl_bin, "--noproxy", "*", "-sS", "--max-time", "1", base_url .. "/api/health" },
-        playback_only = false,
+    run_curl_async({ "--max-time", "1", base_url .. "/api/health" }, nil, {
         capture_stdout = true,
         capture_stderr = true,
     }, function(success, res)

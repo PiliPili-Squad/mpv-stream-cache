@@ -143,6 +143,11 @@ async fn heartbeat_handler(
             builder = builder.header("X-Resolved-Url", val);
         }
     }
+    if let Some(expired_code) = sess.upstream_expired_status() {
+        if let Ok(val) = axum::http::HeaderValue::from_str(&expired_code.to_string()) {
+            builder = builder.header("X-Upstream-Expired", val);
+        }
+    }
     builder
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response())
@@ -2168,5 +2173,247 @@ mod integration_tests {
             .await
             .unwrap();
         assert_eq!(thumb_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn test_heartbeat_reports_and_clears_upstream_expired_header() {
+        use std::sync::atomic::AtomicBool;
+
+        let expired_flag = Arc::new(AtomicBool::new(true));
+        let flag_for_up = Arc::clone(&expired_flag);
+        let up_app = Router::new().route(
+            "/signed.mp4",
+            get(move || {
+                let flag = Arc::clone(&flag_for_up);
+                async move {
+                    if flag.load(Ordering::Acquire) {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_RANGE, "bytes 0-0/1024")
+                        .header(header::CONTENT_LENGTH, "1")
+                        .body(Body::from(vec![0x5Au8]))
+                        .unwrap()
+                }
+            }),
+        );
+        let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(up_listener, up_app).await.ok();
+        });
+
+        let proxy_mgr = Arc::new(SessionManager::new(16 * 1024 * 1024));
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_app = build_router(AppState {
+            manager: Arc::clone(&proxy_mgr),
+            port: proxy_port,
+        });
+        tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app).await.ok();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let reg: serde_json::Value = serde_json::from_slice(
+            &client
+                .post(format!("http://127.0.0.1:{proxy_port}/api/register"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::json!({
+                        "url": format!("http://127.0.0.1:{up_port}/signed.mp4"),
+                        "thumb_policy": "cache_only"
+                    })
+                    .to_string(),
+                )
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let sid = reg["sid"].as_u64().unwrap();
+
+        // First HEAD hits upstream 403 -> marks session expired
+        let head1 = client
+            .head(reg["main_url"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head1.status(), StatusCode::FORBIDDEN);
+
+        let hb1 = client
+            .post(format!("http://127.0.0.1:{proxy_port}/api/session/{sid}/heartbeat"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb1.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            hb1.headers()
+                .get("X-Upstream-Expired")
+                .and_then(|v| v.to_str().ok()),
+            Some("403")
+        );
+
+        // Once upstream recovers (206), expiry flag must clear on subsequent heartbeat
+        expired_flag.store(false, Ordering::Release);
+        let head2 = client
+            .head(reg["main_url"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head2.status(), StatusCode::OK);
+
+        let hb2 = client
+            .post(format!("http://127.0.0.1:{proxy_port}/api/session/{sid}/heartbeat"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb2.status(), StatusCode::NO_CONTENT);
+        assert!(hb2.headers().get("X-Upstream-Expired").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_multi_instance_isolation_and_pinned_eviction() {
+        // 3 MiB test payload per instance; shared cache cap = 4 MiB so both instances contend for LRU eviction
+        let file_a = Arc::new(vec![0xA1u8; 3 * 1024 * 1024]);
+        let file_b = Arc::new(vec![0xB2u8; 3 * 1024 * 1024]);
+        let fa = Arc::clone(&file_a);
+        let fb = Arc::clone(&file_b);
+
+        let up_app = Router::new()
+            .route(
+                "/a.mp4",
+                get(move |headers: axum::http::HeaderMap| {
+                    let data = Arc::clone(&fa);
+                    async move { serve_range_bytes(&data, &headers) }
+                }),
+            )
+            .route(
+                "/b.mp4",
+                get(move |headers: axum::http::HeaderMap| {
+                    let data = Arc::clone(&fb);
+                    async move { serve_range_bytes(&data, &headers) }
+                }),
+            );
+        let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(up_listener, up_app).await.ok();
+        });
+
+        let proxy_mgr = Arc::new(SessionManager::new(4 * 1024 * 1024));
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_app = build_router(AppState {
+            manager: Arc::clone(&proxy_mgr),
+            port: proxy_port,
+        });
+        tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app).await.ok();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let reg_a: serde_json::Value = serde_json::from_slice(
+            &client
+                .post(format!("http://127.0.0.1:{proxy_port}/api/register"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(serde_json::json!({ "url": format!("http://127.0.0.1:{up_port}/a.mp4") }).to_string())
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let reg_b: serde_json::Value = serde_json::from_slice(
+            &client
+                .post(format!("http://127.0.0.1:{proxy_port}/api/register"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(serde_json::json!({ "url": format!("http://127.0.0.1:{up_port}/b.mp4") }).to_string())
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let sid_a = reg_a["sid"].as_u64().unwrap();
+        let sid_b = reg_b["sid"].as_u64().unwrap();
+
+        // Both instances stream all 3 chunks concurrently, exceeding the 4 MiB cap
+        let (resp_a, resp_b) = tokio::join!(
+            client.get(reg_a["main_url"].as_str().unwrap()).send(),
+            client.get(reg_b["main_url"].as_str().unwrap()).send()
+        );
+        let bytes_a = resp_a.unwrap().bytes().await.unwrap();
+        let bytes_b = resp_b.unwrap().bytes().await.unwrap();
+        assert_eq!(bytes_a.len(), 3 * 1024 * 1024);
+        assert_eq!(bytes_b.len(), 3 * 1024 * 1024);
+        assert!(bytes_a.iter().all(|&b| b == 0xA1));
+        assert!(bytes_b.iter().all(|&b| b == 0xB2));
+
+        // Instance A exits and unregisters; instance B must remain active and readable from cache
+        let del_a = client
+            .delete(format!("http://127.0.0.1:{proxy_port}/api/unregister/{sid_a}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_a.status(), StatusCode::NO_CONTENT);
+        assert_eq!(proxy_mgr.session_count(), 1);
+
+        let thumb_b = client
+            .get(reg_b["thumb_url"].as_str().unwrap())
+            .header(header::RANGE, "bytes=0-1023")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(thumb_b.status(), StatusCode::PARTIAL_CONTENT);
+        let tb_bytes = thumb_b.bytes().await.unwrap();
+        assert_eq!(tb_bytes.len(), 1024);
+        assert!(tb_bytes.iter().all(|&b| b == 0xB2));
+
+        // Clean up instance B
+        let del_b = client
+            .delete(format!("http://127.0.0.1:{proxy_port}/api/unregister/{sid_b}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_b.status(), StatusCode::NO_CONTENT);
+        assert_eq!(proxy_mgr.session_count(), 0);
+    }
+
+    fn serve_range_bytes(data: &[u8], headers: &axum::http::HeaderMap) -> Response {
+        let total = data.len();
+        if let Some(range_str) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            if let Some(spec) = range_str.strip_prefix("bytes=") {
+                let mut parts = spec.splitn(2, '-');
+                let start: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let end: usize = parts
+                    .next()
+                    .and_then(|s| if s.is_empty() { None } else { s.parse().ok() })
+                    .unwrap_or(total - 1)
+                    .min(total - 1);
+                if start <= end && start < total {
+                    let slice = data[start..=end].to_vec();
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                        .header(header::CONTENT_LENGTH, slice.len().to_string())
+                        .body(Body::from(slice))
+                        .unwrap();
+                }
+            }
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_LENGTH, total.to_string())
+            .body(Body::from(data.to_vec()))
+            .unwrap()
     }
 }
